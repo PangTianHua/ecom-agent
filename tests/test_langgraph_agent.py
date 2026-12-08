@@ -803,5 +803,221 @@ class TestHardeningRegressionsV040(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("201室", dbg_data["message"]["content"])
 
 
+class TestWorkbenchFeaturesV050(unittest.IsolatedAsyncioTestCase):
+    async def test_kb_online_crud_and_incremental_vector_sync(self) -> None:
+        class CountingEmb(EmbeddingProvider):
+            def __init__(self) -> None:
+                self.embedded_batches: list[int] = []
+
+            @property
+            def model_name(self) -> str:
+                return "test-embed:4"
+
+            def embed_documents(self, docs: list[dict[str, str]]) -> list[list[float]]:
+                self.embedded_batches.append(len(docs))
+                return [
+                    [1.0, 0.0, 0.0, 0.0] if "会员" in (d.get("title", "") + d.get("text", "")) else [0.0, 1.0, 0.0, 0.0]
+                    for d in docs
+                ]
+
+            def embed_query(self, text: str) -> list[float]:
+                return [1.0, 0.0, 0.0, 0.0] if "会员" in text else [0.0, 1.0, 0.0, 0.0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            emb = CountingEmb()
+            rag = LocalKnowledgeRAG(p / "kb.json", embedding_provider=emb, vector_cache_path=p / "vec.db")
+            # 首次全量同步 6 篇默认文档
+            s0 = rag.sync_doc_vectors()
+            self.assertEqual(s0["synced"], 6)
+            self.assertEqual(emb.embedded_batches, [6])
+
+            # 再次无变更同步 -> 0 次 API 调用
+            s1 = rag.sync_doc_vectors()
+            self.assertEqual(s1["synced"], 0)
+            self.assertEqual(emb.embedded_batches, [6])
+
+            # 新增 1 篇自定义政策 -> 仅增量嵌入这 1 篇
+            res = await rag.aupsert_and_sync(
+                doc_id="policy_vip_v050",
+                title="老客复购会员折扣说明",
+                category="会员权益",
+                tags=["老客", "复购", "会员"],
+                content="老客二次预约开荒保洁可享赠送擦玻璃一次权益。",
+            )
+            self.assertEqual(res["doc"]["id"], "policy_vip_v050")
+            self.assertEqual(res["sync"]["synced"], 1)
+            self.assertEqual(emb.embedded_batches, [6, 1])
+
+            hits = await rag.asearch("老客复购会员有啥优惠", top_k=2)
+            self.assertEqual(hits[0]["id"], "policy_vip_v050")
+
+            # 删除条目并清理向量缓存
+            self.assertTrue(await rag.adelete_doc("policy_vip_v050"))
+            self.assertFalse(await rag.adelete_doc("policy_vip_v050"))
+            self.assertNotIn("policy_vip_v050", {d["id"] for d in rag.load_docs()})
+
+    async def test_booking_auto_extract_multiturn_merge_and_staff_confirm(self) -> None:
+        from src.agent.memory import extract_booking_fields
+
+        # 1. 非家政场景（买衣服）不误触发预约单
+        self.assertEqual(extract_booking_fields("我要买2件纯棉短袖 L 码"), {})
+
+        # 2. 别墅保洁需求自动抽取粗粒度信息（不存门牌/手机）
+        f1 = extract_booking_fields("我家是北京朝阳区500平别墅，明天上工要做开荒保洁和深度除胶")
+        self.assertEqual(f1["service_type"], "开荒保洁")
+        self.assertEqual(f1["house_area"], "约 500 ㎡")
+        self.assertEqual(f1["house_type"], "别墅")
+        self.assertEqual(f1["district"], "北京朝阳区")
+        self.assertIn("明天", f1["preferred_time"])
+        self.assertIn("深度除胶", f1["special_notes"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            storage = Storage(p / "ecom.db")
+            adapter = MockShopAdapter()
+            agent = LangGraphEcomAgent(
+                adapter,
+                rag=LocalKnowledgeRAG(p / "kb.json"),
+                memory_store=SqliteMemoryStore(p / "mem.db"),
+                checkpoints_db_path=p / "cp.db",
+            )
+            await agent.startup()
+            orch = SessionOrchestrator(storage=storage, adapter=adapter, agent=agent, debounce_seconds=0)
+            try:
+                await orch.handle_incoming_buyer_message(
+                    "buyer_villa_050", "我家是北京朝阳区500平别墅，明天要做开荒保洁", bypass_debounce=True
+                )
+                b_list1 = storage.list_bookings(buyer_id="buyer_villa_050")
+                self.assertEqual(len(b_list1), 1)
+                self.assertEqual(b_list1[0]["status"], "DRAFT")
+                self.assertEqual(b_list1[0]["house_area"], "约 500 ㎡")
+
+                # 第二轮补充需求自动增量合并进同一 DRAFT 草稿单
+                await orch.handle_incoming_buyer_message(
+                    "buyer_villa_050", "改到后天上午吧，再加一个擦玻璃和深度除胶", bypass_debounce=True
+                )
+                b_list2 = storage.list_bookings(buyer_id="buyer_villa_050")
+                self.assertEqual(len(b_list2), 1)
+                self.assertEqual(b_list2[0]["preferred_time"], "后天上午")
+                self.assertIn("擦玻璃", b_list2[0]["special_notes"])
+                self.assertIn("深度除胶", b_list2[0]["special_notes"])
+
+                # 人工填写报价并确认通知买家
+                confirmed = await orch.staff_update_booking(
+                    b_list2[0]["id"],
+                    status="CONFIRMED",
+                    staff_quote="¥1680（含深度除胶）",
+                    staff_note="安排3名资深师傅上门",
+                    notify_buyer=True,
+                )
+                self.assertEqual(confirmed["status"], "CONFIRMED")
+                msgs = storage.list_messages("buyer_villa_050")
+                self.assertEqual(msgs[-1]["role"], "human_staff")
+                self.assertIn("¥1680", msgs[-1]["content"])
+            finally:
+                await agent.shutdown()
+
+    def test_notifier_multi_platform_payloads_and_ssrf_guard(self) -> None:
+        from src.notifier import StaffNotifier, _detect_webhook_channel, _is_safe_webhook_url
+
+        self.assertEqual(_detect_webhook_channel("https://open.feishu.cn/open-apis/bot/v2/hook/abc"), "feishu")
+        self.assertEqual(_detect_webhook_channel("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=1"), "wecom")
+        self.assertEqual(_detect_webhook_channel("https://oapi.dingtalk.com/robot/send?access_token=1"), "dingtalk")
+        self.assertEqual(_detect_webhook_channel("https://sctapi.ftqq.com/SCT123.send"), "serverchan")
+
+        # SSRF 拦截
+        self.assertFalse(_is_safe_webhook_url("http://open.feishu.cn/hook"))
+        self.assertFalse(_is_safe_webhook_url("https://127.0.0.1/hook"))
+        self.assertFalse(_is_safe_webhook_url("https://169.254.169.254/latest/meta-data"))
+        self.assertFalse(_is_safe_webhook_url("https://192.168.1.10/hook"))
+        self.assertTrue(_is_safe_webhook_url("https://open.feishu.cn/open-apis/bot/v2/hook/abc"))
+
+        n = StaffNotifier(enable_local_os_notify=False, alert_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/secret123")
+        st = n.get_status()
+        self.assertEqual(st["webhook_channel"], "feishu")
+        self.assertEqual(st["webhook_host"], "open.feishu.cn")
+        self.assertNotIn("secret123", str(st))
+
+        mode_f, pl_f = n.build_webhook_request(channel="feishu", kind="approval", title="测试", body="内容", extra={"amount": 159})
+        self.assertEqual(mode_f, "json")
+        self.assertEqual(pl_f["msg_type"], "interactive")
+
+        mode_s, pl_s = n.build_webhook_request(channel="serverchan", kind="handoff", title="测试", body="内容", extra={})
+        self.assertEqual(mode_s, "form")
+        self.assertIn("desp", pl_s)
+
+    def test_v050_fastapi_kb_bookings_analytics_and_eval_flywheel(self) -> None:
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        import app as app_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            iso_storage = Storage(p / "ecom_v050.db")
+            iso_rag = LocalKnowledgeRAG(p / "kb_v050.json")
+            iso_settings = replace(app_mod.settings, data_dir=p)
+
+            iso_storage.ensure_session("b_ana_1")
+            m_b = iso_storage.add_message("b_ana_1", "buyer", "我家朝阳区120平，电话13812345678，开荒保洁怎么算？")
+            m_a = iso_storage.add_message(
+                "b_ana_1",
+                "ai",
+                "页面价 199 元/次。",
+                tool_calls=[{"tool": "search_shop_policy", "duration_ms": 12.5, "status": "ok"}],
+                latency_ms=420.0,
+            )
+            iso_storage.upsert_booking_draft("b_ana_1", {"service_type": "开荒保洁", "house_area": "约 120 ㎡", "district": "朝阳区"})
+            iso_storage.record_daily_usage(prompt_tokens=100, completion_tokens=50, total_tokens=150, requests=1)
+
+            with (
+                patch.object(app_mod, "storage", iso_storage),
+                patch.object(app_mod, "rag", iso_rag),
+                patch.object(app_mod, "settings", iso_settings),
+                patch.object(app_mod.orchestrator, "storage", iso_storage),
+                TestClient(app_mod.app) as client,
+            ):
+                # 1. 在线知识库 CRUD & 检索试测 API
+                r_kb = client.post(
+                    "/api/staff/kb",
+                    json={
+                        "id": "policy_holiday",
+                        "title": "节假日加急服务费说明",
+                        "category": "服务说明",
+                        "tags": ["节假日", "加急"],
+                        "content": "法定节假日上门保洁需提前 48 小时预约。",
+                    },
+                )
+                self.assertEqual(r_kb.status_code, 200)
+                r_test = client.post("/api/staff/kb/test", json={"query": "节假日提前多久预约", "top_k": 2})
+                self.assertEqual(r_test.status_code, 200)
+                self.assertEqual(r_test.json()["hits"][0]["id"], "policy_holiday")
+
+                # 2. 运营数据看板 API
+                r_ana = client.get("/api/staff/analytics?days=7")
+                self.assertEqual(r_ana.status_code, 200)
+                ana = r_ana.json()["analytics"]
+                self.assertEqual(ana["sessions"]["ai_resolved_rate"], 100.0)
+                self.assertEqual(ana["latency"]["p50_ms"], 420.0)
+                self.assertEqual(ana["tools_top"][0]["tool"], "search_shop_policy")
+                self.assertEqual(ana["bookings"]["DRAFT"], 1)
+
+                # 3. 一键脱敏沉淀为 Eval Badcase 飞轮
+                r_pro = client.post(
+                    f"/api/debug/message/{m_a['id']}/promote-eval",
+                    json={"category": "presales_and_card", "expected_must_contain": ["199"], "note": "验证脱敏"},
+                )
+                self.assertEqual(r_pro.status_code, 200)
+                case = r_pro.json()["case"]
+                self.assertNotIn("13812345678", case["input"])
+                self.assertIn("138****5678", case["input"])
+                self.assertEqual(len(client.get("/api/staff/eval/badcases").json()["badcases"]), 1)
+                self.assertEqual(client.delete(f"/api/staff/eval/badcases/{case['id']}").status_code, 200)
+                self.assertEqual(len(client.get("/api/staff/eval/badcases").json()["badcases"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

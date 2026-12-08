@@ -262,6 +262,104 @@ def extract_objective_slots(user_text: str) -> list[dict[str, str]]:
     return found
 
 
+_BOOKING_SERVICE_KEYWORDS = ("开荒保洁", "开荒", "保洁", "擦玻璃", "地毯清洗", "二次精保", "上门服务", "上门", "上工", "深度除胶")
+_BOOKING_HOUSE_TYPES = ("独栋别墅", "联排别墅", "别墅", "复式", "大平层", "毛坯房", "精装房", "写字楼", "办公室", "商铺", "公寓", "普通住宅")
+_BOOKING_SPECIAL_ITEMS = ("擦玻璃", "地毯清洗", "二次精保", "深度除胶", "除胶", "加急", "明天上工", "油烟机", "全屋消杀", "家电清洗")
+_BOOKING_DISTRICT_IGNORE = frozenset({"小区", "社区", "地区", "盲区", "景区", "园区", "城区", "郊区", "山区", "专区", "市区", "全区"})
+_BOOKING_DISTRICT_RE = re.compile(
+    r"((?:北京|上海|广州|深圳|杭州|成都|重庆|南京|武汉|苏州|天津|西安|长沙|郑州|青岛|厦门|宁波)?[\u4e00-\u9fff]{2,5}(?:新区|区|县))"
+)
+_BOOKING_TIME_RE = re.compile(
+    r"(明天上午|明天下午|明天晚上|明天|后天上午|后天下午|后天|大后天|本周末|下周末|周末上午|周末下午|周末晚上|工作日上午|工作日下午|工作日晚上|周末|工作日|\d{1,2}月\d{1,2}[日号]|下周[一二三四五六日天]|周[一二三四五六日天](?:上午|下午|晚上)?)"
+)
+
+
+def extract_booking_fields(user_text: str, *, has_existing_draft: bool = False) -> dict[str, str]:
+    """
+    轻量级、零 LLM 成本的家政/保洁预约需求结构化抽取器：
+    - 仅提取客观服务维度（服务类型、面积、房型、粗粒度行政区、期望时间、特殊附加项）；
+    - 绝不保存具体门牌号、手机号等高敏隐私（只保留行政区级位置）。
+    """
+    text = (user_text or "").strip()
+    if not text:
+        return {}
+
+    fields: dict[str, str] = {}
+
+    # 1. 服务类型（已有草稿时，仅当买家明确说新主服务且不是“加一个擦玻璃”类附加项时才更新主服务）
+    if not has_existing_draft:
+        for svc in ("开荒保洁", "二次精保", "地毯清洗", "擦玻璃", "深度保洁", "家政保洁"):
+            if svc in text:
+                fields["service_type"] = svc
+                break
+        if "service_type" not in fields and any(k in text for k in ("开荒", "保洁")):
+            fields["service_type"] = "开荒保洁"
+
+    # 2. 房屋面积
+    m_area = re.search(r"(\d{2,4}(?:\.\d)?)\s*(?:平米|平方|平|㎡|m2)", text, flags=re.IGNORECASE)
+    if m_area:
+        val = float(m_area.group(1))
+        if 10 <= val <= 5000:
+            fields["house_area"] = f"约 {m_area.group(1)} ㎡"
+
+    # 3. 房型
+    for ht in _BOOKING_HOUSE_TYPES:
+        if ht in text:
+            fields["house_type"] = ht
+            break
+
+    # 4. 粗粒度所在区/县（仅留区县级，排除“小区/地区”等泛词，不收门牌号）
+    for m_dist in _BOOKING_DISTRICT_RE.finditer(text):
+        cand = m_dist.group(1)
+        if any(cand.endswith(ig) for ig in _BOOKING_DISTRICT_IGNORE):
+            continue
+        # 剔除前缀非地名动词（如“我家是北京朝阳区”->“北京朝阳区”，“在朝阳区”->“朝阳区”）
+        cand = re.sub(r"^(?:我家是|我家在|住在|位于|我在|是在|是|在|去|到)", "", cand)
+        if len(cand) >= 3 and not any(cand.endswith(ig) for ig in _BOOKING_DISTRICT_IGNORE):
+            fields["district"] = cand[:16]
+            break
+
+    # 5. 期望上门时间
+    m_time = _BOOKING_TIME_RE.search(text)
+    if m_time:
+        fields["preferred_time"] = m_time.group(1)
+
+    # 6. 附加/加急需求（避免“深度除胶”和子串“除胶”重复记录）
+    notes: list[str] = []
+    for item in _BOOKING_SPECIAL_ITEMS:
+        if item in text and item != fields.get("service_type"):
+            if any(item in existing for existing in notes):
+                continue
+            notes.append(item)
+    if "明天" in text and any(k in text for k in ("上工", "上门", "急", "赶")):
+        if "加急" not in notes:
+            notes.append("加急排期")
+    if notes:
+        fields["special_notes"] = "、".join(dict.fromkeys(notes))
+
+    # 判断是否为有效预约意图：
+    # - 首次建单：必须具备服务/家政/房型语境且至少有 2 个有效维度（如 面积+房型 / 服务+面积 / 服务+时间）；
+    # - 已有 DRAFT 草稿：只要更新了面积/房型/区县/时间/附加项中任意 1 项即允许增量合并。
+    has_service_context = (
+        any(k in text for k in _BOOKING_SERVICE_KEYWORDS)
+        or "house_type" in fields
+        or "house_area" in fields
+    )
+    if has_existing_draft:
+        update_keys = set(fields.keys()) - {"service_type"}
+        if update_keys:
+            return fields
+        return {}
+
+    if not has_service_context:
+        return {}
+    meaningful_keys = [k for k in fields if k in ("house_area", "house_type", "district", "preferred_time", "special_notes")]
+    if len(meaningful_keys) >= 2 or ("service_type" in fields and len(meaningful_keys) >= 1):
+        fields.setdefault("service_type", "开荒保洁")
+        return fields
+    return {}
+
+
 def _sanitize_tool_pairs(messages: list[BaseMessage]) -> list[BaseMessage]:
     """
     严格保证任意长度消息序列中 AIMessage(tool_calls) 与 ToolMessage 完整配对：

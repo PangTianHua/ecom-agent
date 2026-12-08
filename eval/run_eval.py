@@ -182,9 +182,18 @@ async def evaluate_case(
     }
 
 
-async def run_suite(mode: str, limit: int | None) -> dict[str, Any]:
+async def run_suite(mode: str, limit: int | None, include_custom: bool = False) -> dict[str, Any]:
     dataset_path = ROOT_DIR / "eval" / "dataset_50.json"
     cases: list[dict[str, Any]] = json.loads(dataset_path.read_text(encoding="utf-8"))
+    if include_custom:
+        custom_path = settings.data_dir / "custom_badcases.json"
+        if custom_path.exists():
+            try:
+                custom_cases = json.loads(custom_path.read_text(encoding="utf-8"))
+                if isinstance(custom_cases, list):
+                    cases.extend(custom_cases)
+            except Exception:
+                pass
     if limit and limit > 0:
         cases = cases[:limit]
 
@@ -278,9 +287,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="运行微信小店智能客服 50 题自动化 Eval 评测基准")
     parser.add_argument("--mode", choices=("offline", "live"), default="offline", help="offline=全管线确定性评测, live=真实大模型端到端评测")
     parser.add_argument("--limit", type=int, default=0, help="可选限制评测前 N 题（0 表示全量 50 题）")
+    parser.add_argument("--include-custom", action="store_true", help="合并运行工作台沉淀的真实 Badcase（data/custom_badcases.json）")
     args = parser.parse_args()
 
-    report = asyncio.run(run_suite(args.mode, args.limit or None))
+    report = asyncio.run(run_suite(args.mode, args.limit or None, include_custom=args.include_custom))
     out_dir = ROOT_DIR / "eval" / "reports"
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / f"latest_{args.mode}_eval.json"
