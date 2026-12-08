@@ -333,6 +333,20 @@ class TestMemoryAndCardExtraction(unittest.TestCase):
             self.assertEqual(hits_fb[0]["id"], "policy_return")
             self.assertEqual(hits_fb[0]["retrieval"], "bm25")
 
+            # 模拟触及日级硬额度熔断（daily_call_limit=1）：超限后 0 次外部调用，自动返回 bm25_quota_guard
+            capped_fake = FakeEmbedding()
+            rag_cap = LocalKnowledgeRAG(
+                p / "kb.json",
+                embedding_provider=capped_fake,
+                vector_cache_path=p / "vec3.db",
+                daily_call_limit=1,
+            )
+            # 文档初始化已用掉 1 次配额，随后的 Query 调用应被硬熔断拦截
+            hits_cap = rag_cap.search("退货政策是什么", top_k=2)
+            self.assertEqual(hits_cap[0]["retrieval"], "bm25_quota_guard")
+            self.assertEqual(capped_fake.query_calls, 0)
+            self.assertTrue(rag_cap.get_embed_quota_status()["quota_exceeded"])
+
         # 校验 GeminiEmbeddingProvider 请求格式（v2 前缀 vs v1 taskType）
         p_v2 = GeminiEmbeddingProvider(api_key="dummy", model="gemini-embedding-2", output_dimensionality=768)
         req_v2 = p_v2._build_single_request("运费险", is_query=True)

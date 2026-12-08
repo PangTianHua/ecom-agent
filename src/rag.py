@@ -5,7 +5,9 @@ import json
 import math
 import re
 import sqlite3
+import time
 from abc import ABC, abstractmethod
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -235,8 +237,12 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+class EmbedQuotaExceededError(RuntimeError):
+    """触发嵌入 API 日级/分钟级硬额度熔断（禁止继续发外部请求，自动降级纯 BM25）"""
+
+
 class _SqliteVectorCache:
-    """本地持久化向量缓存（文档向量按内容 SHA-256 增量更新；高频 Query 向量本地缓存 0ms 复用）"""
+    """本地持久化向量缓存 + 持久化日级调用硬额度台账（重启不重置计数，彻底防烧额度/信用卡）"""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -258,6 +264,12 @@ class _SqliteVectorCache:
                     vector_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (query_hash, model_ns)
+                );
+                CREATE TABLE IF NOT EXISTS daily_embed_usage (
+                    day TEXT PRIMARY KEY,
+                    calls INTEGER NOT NULL DEFAULT 0,
+                    chars INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
                 );
                 """
             )
@@ -321,6 +333,32 @@ class _SqliteVectorCache:
                 "DELETE FROM query_vectors WHERE rowid NOT IN (SELECT rowid FROM query_vectors ORDER BY updated_at DESC LIMIT 500)"
             )
 
+    def get_daily_usage(self, day: str | None = None) -> dict[str, Any]:
+        target_day = day or datetime.now().strftime("%Y-%m-%d")
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM daily_embed_usage WHERE day = ?", (target_day,)).fetchone()
+        if not row:
+            return {"day": target_day, "calls": 0, "chars": 0, "updated_at": ""}
+        return dict(row)
+
+    def record_embed_call(self, calls: int, chars: int) -> dict[str, Any]:
+        day = datetime.now().strftime("%Y-%m-%d")
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO daily_embed_usage (day, calls, chars, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(day) DO UPDATE SET
+                    calls = calls + excluded.calls,
+                    chars = chars + excluded.chars,
+                    updated_at = excluded.updated_at
+                """,
+                (day, int(calls), int(chars), ts),
+            )
+            row = conn.execute("SELECT * FROM daily_embed_usage WHERE day = ?", (day,)).fetchone()
+        return dict(row) if row else {"day": day, "calls": calls, "chars": chars, "updated_at": ts}
+
 
 class LocalKnowledgeRAG:
     """
@@ -340,15 +378,59 @@ class LocalKnowledgeRAG:
         *,
         embedding_provider: EmbeddingProvider | None = None,
         vector_cache_path: Path | None = None,
+        daily_call_limit: int = 200,
+        rpm_limit: int = 15,
+        daily_char_limit: int = 100000,
     ) -> None:
         self.kb_path = kb_path
         self.embedding_provider = embedding_provider
+        self.daily_call_limit = max(1, int(daily_call_limit))
+        self.rpm_limit = max(1, int(rpm_limit))
+        self.daily_char_limit = max(1000, int(daily_char_limit))
+        self._recent_call_ts: deque[float] = deque()
         self._vector_cache = (
             _SqliteVectorCache(vector_cache_path or (kb_path.parent / "rag_vectors.db"))
             if embedding_provider is not None
             else None
         )
         self._ensure_kb_file()
+
+    def get_embed_quota_status(self) -> dict[str, Any]:
+        if self._vector_cache is None or self.embedding_provider is None:
+            return {"enabled": False}
+        usage = self._vector_cache.get_daily_usage()
+        calls_used = int(usage.get("calls", 0) or 0)
+        chars_used = int(usage.get("chars", 0) or 0)
+        return {
+            "enabled": True,
+            "model": self.embedding_provider.model_name,
+            "day": usage.get("day", ""),
+            "calls_used": calls_used,
+            "calls_limit": self.daily_call_limit,
+            "chars_used": chars_used,
+            "chars_limit": self.daily_char_limit,
+            "rpm_limit": self.rpm_limit,
+            "quota_exceeded": (calls_used >= self.daily_call_limit) or (chars_used >= self.daily_char_limit),
+        }
+
+    def _consume_embed_quota_or_raise(self, calls: int, chars: int) -> None:
+        """在真正发送外部 HTTP 请求前执行硬额度校验（重启持久 + 分钟级滑窗），超限直接阻断"""
+        assert self._vector_cache is not None
+        now = time.time()
+        while self._recent_call_ts and now - self._recent_call_ts[0] > 60.0:
+            self._recent_call_ts.popleft()
+        if len(self._recent_call_ts) + calls > self.rpm_limit:
+            raise EmbedQuotaExceededError(f"触发嵌入 API 分钟级硬上限 ({self.rpm_limit} RPM)")
+
+        usage = self._vector_cache.get_daily_usage()
+        if int(usage.get("calls", 0) or 0) + calls > self.daily_call_limit:
+            raise EmbedQuotaExceededError(f"触发嵌入 API 日级调用硬上限 ({self.daily_call_limit} 次/天)")
+        if int(usage.get("chars", 0) or 0) + chars > self.daily_char_limit:
+            raise EmbedQuotaExceededError(f"触发嵌入 API 日级字符硬上限 ({self.daily_char_limit} 字/天)")
+
+        for _ in range(calls):
+            self._recent_call_ts.append(now)
+        self._vector_cache.record_embed_call(calls=calls, chars=chars)
 
     @property
     def mode_name(self) -> str:
@@ -439,17 +521,21 @@ class LocalKnowledgeRAG:
                 missing_docs.append((doc_id, h, {"title": title, "text": body}))
 
         if missing_docs:
+            total_chars = sum(len(item[2].get("title", "")) + len(item[2].get("text", "")) for item in missing_docs)
+            batch_calls = max(1, (len(missing_docs) + 99) // 100)
+            self._consume_embed_quota_or_raise(calls=batch_calls, chars=total_chars)
             vectors = self.embedding_provider.embed_documents([item[2] for item in missing_docs])
             for (doc_id, h, _), vec in zip(missing_docs, vectors):
                 if vec:
                     self._vector_cache.put_doc_vector(doc_id, ns, h, vec)
                     doc_vec_map[doc_id] = vec
 
-        # 2. 归一化 Query 并命中本地缓存（高频问题 0ms 网络延迟）
+        # 2. 归一化 Query 并命中本地缓存（高频问题 0ms 网络延迟，0 额度消耗）
         norm_q = re.sub(r"[\s，。！？!?,~～]+", "", query.strip().lower())
         q_hash = _sha256(norm_q or query.strip())
         q_vec = self._vector_cache.get_query_vector(q_hash, ns)
         if q_vec is None:
+            self._consume_embed_quota_or_raise(calls=1, chars=len(query.strip()))
             q_vec = self.embedding_provider.embed_query(query.strip())
             if q_vec:
                 self._vector_cache.put_query_vector(q_hash, ns, q_vec)
@@ -499,6 +585,18 @@ class LocalKnowledgeRAG:
                         for did, score in fused[:top_k]
                         if did in doc_by_id
                     ]
+            except EmbedQuotaExceededError:
+                return [
+                    {
+                        "id": d.get("id", ""),
+                        "title": d.get("title", ""),
+                        "category": d.get("category", ""),
+                        "content": d.get("content", ""),
+                        "score": s,
+                        "retrieval": "bm25_quota_guard",
+                    }
+                    for s, d in bm25_ranked[:top_k]
+                ]
             except Exception:
                 # 跨境网络波动或限流时自动无感降级纯 BM25，保障客服永不中断
                 pass
