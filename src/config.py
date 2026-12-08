@@ -118,9 +118,9 @@ def load_settings() -> Settings:
         gemini_embedding_model=os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-2").strip(),
         gemini_embedding_dims=int(os.getenv("GEMINI_EMBEDDING_DIMS", "768")),
         gemini_proxy_url=(os.getenv("GEMINI_PROXY_URL") or "").strip(),
-        gemini_embed_daily_limit=int(os.getenv("GEMINI_EMBED_DAILY_LIMIT", "200")),
-        gemini_embed_rpm_limit=int(os.getenv("GEMINI_EMBED_RPM_LIMIT", "15")),
-        gemini_embed_daily_char_limit=int(os.getenv("GEMINI_EMBED_DAILY_CHAR_LIMIT", "100000")),
+        gemini_embed_daily_limit=int(os.getenv("GEMINI_EMBED_DAILY_LIMIT", "800")),
+        gemini_embed_rpm_limit=int(os.getenv("GEMINI_EMBED_RPM_LIMIT", "80")),
+        gemini_embed_daily_char_limit=int(os.getenv("GEMINI_EMBED_DAILY_CHAR_LIMIT", "500000")),
     )
 
 
