@@ -306,3 +306,24 @@ class WeChatShopAdapter(ChannelAdapter):
             "/channels/ec/aftersale/rejectapply",
             {"after_sale_order_id": aftersale_order_id, "reject_reason": reason},
         )
+
+    async def download_media(self, media_id: str) -> bytes | None:
+        """按 media_id 下载买家发送的微信小店临时图片（用于多模态视觉识别，限 5MB 以内）"""
+        if not media_id:
+            return None
+        try:
+            token = await self.get_access_token()
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(
+                    f"{self.BASE_URL}/cgi-bin/media/get",
+                    params={"access_token": token, "media_id": media_id},
+                )
+                resp.raise_for_status()
+                ctype = resp.headers.get("content-type", "").lower()
+                if "json" in ctype or "text" in ctype:
+                    return None
+                if len(resp.content) > 5 * 1024 * 1024:
+                    return None
+                return resp.content
+        except Exception:
+            return None

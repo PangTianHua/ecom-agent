@@ -242,6 +242,44 @@ class TestMemoryAndCardExtraction(unittest.TestCase):
         self.assertEqual(card2.card_type, "order")
         self.assertEqual(card2.order_id, "ORD20261206001")
 
+        _, _, _, _, card3 = _extract_wechat_kf_event(
+            {
+                "Event": "commkf_send_msg_to_kf",
+                "open_id": "wx_u1",
+                "msg_id": "m_img_1",
+                "msg_type": "image",
+                "image": {"media_id": "MEDIA_123", "pic_url": "https://example.com/a.jpg"},
+            }
+        )
+        self.assertIsNotNone(card3)
+        assert card3 is not None
+        self.assertEqual(card3.card_type, "image")
+        self.assertEqual(card3.media_id, "MEDIA_123")
+        self.assertEqual(card3.pic_url, "https://example.com/a.jpg")
+
+    def test_calc_fastpath_and_image_intent_routing(self) -> None:
+        policy = PermissionPolicyEngine()
+        adapter = MockShopAdapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = LangGraphEcomAgent(
+                adapter,
+                rag=LocalKnowledgeRAG(Path(tmp) / "kb.json"),
+                memory_store=SqliteMemoryStore(Path(tmp) / "mem.db"),
+                checkpoints_db_path=Path(tmp) / "cp.db",
+            )
+            intent = policy.classify_intent("买2件159元的防晒外套，再用20元满减券，一共多少钱？")
+            self.assertEqual(intent, "calc")
+            allowed = policy.select_allowed_tools(intent, "buyer", agent.registry)
+            self.assertIn("calculate_order_amount", allowed)
+            self.assertNotIn("list_products", allowed)
+            self.assertNotIn("search_shop_policy", allowed)
+
+            img_aftersale = policy.classify_intent(
+                "包装破损了怎么处理",
+                card=CardPayload(card_type="image", vision_summary="外箱破损"),
+            )
+            self.assertEqual(img_aftersale, "aftersale")
+
 
 class TestLangGraphWorkflowAndNativeHITL(unittest.IsolatedAsyncioTestCase):
     async def test_full_hitl_persist_restart_approve_reject_escalate(self) -> None:

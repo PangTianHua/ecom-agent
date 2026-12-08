@@ -40,6 +40,10 @@ class Settings:
     # 人工审批与转人工通知配置
     enable_local_os_notify: bool
     alert_webhook_url: str
+    # 可选多模态图片视觉识别配置（支持任意 OpenAI 兼容 Vision 接口，留空自动优雅降级）
+    vision_base_url: str
+    vision_api_key: str
+    vision_model: str
 
     @property
     def db_path(self) -> Path:
@@ -91,6 +95,9 @@ def load_settings() -> Settings:
         memory_ttl_days=int(os.getenv("MEMORY_TTL_DAYS", "30")),
         enable_local_os_notify=_env_bool("ENABLE_LOCAL_OS_NOTIFY", True),
         alert_webhook_url=os.getenv("ALERT_WEBHOOK_URL", "").strip(),
+        vision_base_url=os.getenv("VISION_BASE_URL", "").strip(),
+        vision_api_key=os.getenv("VISION_API_KEY", "").strip(),
+        vision_model=os.getenv("VISION_MODEL", "").strip(),
     )
 
 

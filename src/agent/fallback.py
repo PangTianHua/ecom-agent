@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from src.agent.state import CardPayload
 from src.channels.base import ChannelAdapter
 from src.rag import LocalKnowledgeRAG
 
@@ -13,12 +14,61 @@ async def run_rule_fallback(
     buyer_id: str,
     text: str,
     auto_refund_limit: float = 100.0,
+    card: CardPayload | None = None,
 ) -> dict[str, Any]:
     """
     确定性规则降级引擎（无 LLM Key、触发日级预算熔断、或 LLM 重试耗尽时兜底），确保线上零宕机。
     返回字段: reply, tool_audit_log, pending_hitl_call (optional)
     """
     audits: list[dict[str, Any]] = []
+
+    if card is not None and card.card_type == "product" and card.product_id:
+        prod = await adapter.get_product_stock(card.product_id)
+        audits.append(
+            {
+                "tool": "get_product_stock",
+                "domain": "presales",
+                "permission": "L0_READ_PUBLIC",
+                "args": {"product_id": card.product_id},
+                "status": "ok",
+                "duration_ms": 0.0,
+                "result_preview": str(prod)[:300],
+            }
+        )
+        if prod:
+            title = prod.get("name") or prod.get("title") or card.product_id
+            price = prod.get("price", "-")
+            stock_obj = prod.get("stock")
+            stock_desc = (
+                "、".join(f"{k}({v}件)" for k, v in stock_obj.items())
+                if isinstance(stock_obj, dict)
+                else str(stock_obj if stock_obj is not None else "有货")
+            )
+            return {
+                "reply": f"【{title}】当前实时售价 ¥{price}，实时库存：{stock_desc}。",
+                "tool_audit_log": audits,
+            }
+
+    if card is not None and card.card_type == "order" and card.order_id:
+        order = await adapter.get_order(buyer_id, card.order_id)
+        audits.append(
+            {
+                "tool": "get_order",
+                "domain": "orders",
+                "permission": "L1_READ_SCOPED",
+                "args": {"order_id": card.order_id},
+                "status": "ok",
+                "duration_ms": 0.0,
+                "result_preview": str(order)[:300],
+            }
+        )
+        if order:
+            status = order.get("status_text") or order.get("status") or "处理中"
+            name = order.get("product_name") or order.get("title") or "商品订单"
+            return {
+                "reply": f"为您查到订单 {order.get('order_id', card.order_id)}（{name}）：【{status}】{order.get('logistics', '')}",
+                "tool_audit_log": audits,
+            }
 
     if any(k in text for k in ("同意退款", "帮我退", "申请退款", "立即退款", "退掉外套")):
         aftersales = await adapter.list_aftersales(buyer_id)

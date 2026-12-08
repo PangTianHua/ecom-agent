@@ -116,6 +116,7 @@
           <button class="btn" onclick="quickBuyer('你们店里目前在售什么商品？多少钱还有库存吗？')">查商品库存</button>
           <button class="btn" onclick="sendProductCard()">📦 发商品卡片</button>
           <button class="btn" onclick="sendOrderCard()">🧾 发订单卡片</button>
+          <button class="btn" onclick="sendImageCard()">🖼️ 发售后图片</button>
           <button class="btn" onclick="quickBuyer('买2件159元的防晒外套，再用20元满减券，一共多少钱？')">🧮 AST算价沙箱</button>
           <button class="btn" onclick="quickBuyer('帮我直接同意退款')">💰 触发HITL审批</button>
           <button class="btn" onclick="quickBuyer('再不解决我就去12315投诉')">🚨 红线转人工</button>
@@ -368,6 +369,13 @@
 
     function sendOrderCard() {
       sendBuyerMsg('', { card_type: 'order', order_id: 'ORD20261206001', card_title: '重磅 280g 纯棉短袖 T 恤' });
+    }
+
+    function sendImageCard() {
+      sendBuyerMsg('收到的包装边角有点破损，帮我看看怎么处理', {
+        card_type: 'image',
+        vision_summary: '快递外包装纸箱右下角有明显压扁破损，内部防晒外套塑料袋完好未见污渍'
+      });
     }
 
     async function sendBurst() {

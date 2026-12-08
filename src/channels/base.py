@@ -45,3 +45,7 @@ class ChannelAdapter(ABC):
     @abstractmethod
     async def reject_aftersale(self, aftersale_order_id: str, reason: str) -> dict[str, Any]:
         """拒绝售后申请（高危写操作）"""
+
+    async def download_media(self, media_id: str) -> bytes | None:
+        """按 media_id 下载买家发送的临时图片素材（默认不支持，由真实微信小店适配器覆写）"""
+        return None
