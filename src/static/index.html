@@ -90,7 +90,10 @@
 
     <div id="alertBanner" class="alert-banner">
       <span id="alertBannerText">🔔 有高危退款待审批或买家请求人工接管！</span>
-      <button class="btn primary" onclick="jumpToFirstAlert()">立即前往处理</button>
+      <span class="row">
+        <button class="btn" onclick="acknowledgeCurrentAlert()">🔕 已知晓(静音)</button>
+        <button class="btn primary" onclick="jumpToFirstAlert()">立即前往处理</button>
+      </span>
     </div>
 
     <div class="tabs">
@@ -196,6 +199,7 @@
     let sessionsById = {};
     let sharedAudioCtx = null;
     let repeatReminderTimer = null;
+    let acknowledgedAlertSig = '';
     const BASE_TITLE = '微信小店智能客服 Agent · LangGraph 双视角工作台';
 
     // 首次点击页面任意位置自动解锁 Web Audio，防止浏览器静音策略拦截审批提示音
@@ -299,8 +303,17 @@
     }
 
     function jumpToFirstAlert() {
+      acknowledgeCurrentAlert();
       if (firstAlertBuyerId) selectedStaffBuyer = firstAlertBuyerId;
       switchTab('staff', document.getElementById('tabBtnStaff'));
+    }
+
+    function acknowledgeCurrentAlert() {
+      acknowledgedAlertSig = lastAlertSignature || 'ack';
+      if (repeatReminderTimer) {
+        clearTimeout(repeatReminderTimer);
+        repeatReminderTimer = null;
+      }
     }
 
     function switchTab(name, btn) {
@@ -495,10 +508,20 @@
           : `【🔔待人工(${handoffSessions.length})】${BASE_TITLE}`;
 
         const sig = unreadAlertSessions.map(s => `${s.buyer_id}:${s.state}:${s.unread_count}`).join('|') + '#' + pendingIdsStr;
-        if (lastAlertSignature && sig !== lastAlertSignature) {
+        const isFirstLoad = !lastAlertSignature;
+        if (!isFirstLoad && sig !== lastAlertSignature && sig !== acknowledgedAlertSig) {
           if (pendingIdsStr && pendingIdsStr !== lastPendingApprovalIds) {
             playApprovalTone();
             sendDesktopNotify('💰 高危退款待人工审批', parts.join('；'));
+            // 仅针对新到的审批单：60 秒后温和复响 1 次即停，绝不无限循环扰民
+            if (repeatReminderTimer) clearTimeout(repeatReminderTimer);
+            const expectedIds = pendingIdsStr;
+            repeatReminderTimer = setTimeout(() => {
+              repeatReminderTimer = null;
+              if (soundEnabled && lastPendingApprovalIds === expectedIds && acknowledgedAlertSig !== sig) {
+                playApprovalTone();
+              }
+            }, 60000);
           } else {
             playHandoffTone();
             sendDesktopNotify('🔔 微信小店人工客服提醒', parts.join('；'));
@@ -506,23 +529,14 @@
         }
         lastAlertSignature = sig;
         lastPendingApprovalIds = pendingIdsStr;
-
-        // 待审批未处理时每 30 秒温和复响一次，防止人工暂时离开错过审批
-        if (pendingCount > 0 && !repeatReminderTimer) {
-          repeatReminderTimer = setInterval(() => {
-            if (soundEnabled) playApprovalTone();
-          }, 30000);
-        } else if (pendingCount === 0 && repeatReminderTimer) {
-          clearInterval(repeatReminderTimer);
-          repeatReminderTimer = null;
-        }
       } else {
         banner.classList.remove('show');
         document.title = BASE_TITLE;
         lastAlertSignature = 'none';
         lastPendingApprovalIds = '';
+        acknowledgedAlertSig = '';
         if (repeatReminderTimer) {
-          clearInterval(repeatReminderTimer);
+          clearTimeout(repeatReminderTimer);
           repeatReminderTimer = null;
         }
       }
