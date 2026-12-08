@@ -18,7 +18,7 @@ from src.channels.wechat_shop import WeChatShopAdapter
 from src.config import BASE_DIR, settings
 from src.notifier import StaffNotifier
 from src.orchestrator import SessionOrchestrator
-from src.rag import LocalKnowledgeRAG
+from src.rag import GeminiEmbeddingProvider, LocalKnowledgeRAG
 from src.storage import (
     STATE_AI_ACTIVE,
     STATE_HUMAN_HANDOFF,
@@ -28,7 +28,22 @@ from src.storage import (
 )
 
 storage = Storage(settings.db_path)
-rag = LocalKnowledgeRAG(settings.data_dir / "knowledge_base.json")
+embedding_provider = (
+    GeminiEmbeddingProvider(
+        api_key=settings.gemini_api_key,
+        model=settings.gemini_embedding_model,
+        output_dimensionality=settings.gemini_embedding_dims,
+        base_url=settings.gemini_base_url,
+        proxy_url=settings.gemini_proxy_url,
+    )
+    if settings.gemini_api_key
+    else None
+)
+rag = LocalKnowledgeRAG(
+    settings.data_dir / "knowledge_base.json",
+    embedding_provider=embedding_provider,
+    vector_cache_path=settings.rag_vectors_db_path,
+)
 
 
 def _build_adapter() -> ChannelAdapter:
@@ -300,7 +315,7 @@ async def health() -> dict[str, Any]:
         "llm_provider": settings.llm_provider,
         "llm_model": settings.llm_model,
         "llm_configured": agent.llm_enabled,
-        "rag_mode": "bm25_2gram_tag",
+        "rag_mode": rag.mode_name,
         "rag_docs": len(rag.load_docs()),
         "debounce_seconds": settings.debounce_seconds,
         "daily_usage": storage.get_daily_usage(),
@@ -309,6 +324,7 @@ async def health() -> dict[str, Any]:
         "active_tools": sum(1 for t in tools_desc if t["enabled"] and not t["extension_slot"]),
         "extension_slots": sum(1 for t in tools_desc if t["extension_slot"]),
         "vision_enabled": agent.image_analyzer.enabled,
+        "vision_model": agent.image_analyzer.model if agent.image_analyzer.enabled else "",
         "local_os_notify": settings.enable_local_os_notify,
         "port": settings.port,
         "time": now_iso(),

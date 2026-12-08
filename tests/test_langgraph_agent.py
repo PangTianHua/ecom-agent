@@ -21,7 +21,7 @@ from src.agent.memory import extract_objective_slots, trim_messages_safely
 from src.agent.sandbox import SafeMathSandboxError, redact_pii_text
 from src.channels.mock_shop import MockShopAdapter
 from src.orchestrator import SessionOrchestrator
-from src.rag import LocalKnowledgeRAG
+from src.rag import EmbeddingProvider, GeminiEmbeddingProvider, LocalKnowledgeRAG
 from src.storage import (
     STATE_AI_ACTIVE,
     STATE_HUMAN_HANDOFF,
@@ -279,6 +279,70 @@ class TestMemoryAndCardExtraction(unittest.TestCase):
                 card=CardPayload(card_type="image", vision_summary="外箱破损"),
             )
             self.assertEqual(img_aftersale, "aftersale")
+
+    def test_hybrid_rrf_rag_cache_and_fallback(self) -> None:
+        class FakeEmbedding(EmbeddingProvider):
+            def __init__(self, fail: bool = False) -> None:
+                self.fail = fail
+                self.doc_calls = 0
+                self.query_calls = 0
+
+            @property
+            def model_name(self) -> str:
+                return "gemini-embedding-2:768"
+
+            def embed_documents(self, docs: list[dict[str, str]]) -> list[list[float]]:
+                self.doc_calls += 1
+                if self.fail:
+                    raise RuntimeError("network timeout")
+                out = []
+                for d in docs:
+                    text = d.get("title", "") + d.get("text", "")
+                    out.append([1.0, 0.0] if "发票" in text else [0.0, 1.0])
+                return out
+
+            def embed_query(self, text: str) -> list[float]:
+                self.query_calls += 1
+                if self.fail:
+                    raise RuntimeError("network timeout")
+                return [1.0, 0.0] if ("报销" in text or "财税" in text) else [0.0, 1.0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            fake = FakeEmbedding()
+            rag = LocalKnowledgeRAG(p / "kb.json", embedding_provider=fake, vector_cache_path=p / "vec.db")
+            self.assertIn("hybrid_rrf", rag.mode_name)
+
+            # 首次查询写入文档与 Query 缓存，准确召回发票政策（即便 query 未出现“发票”二字）
+            hits1 = rag.search("公司财税凭证怎么领", top_k=2)
+            self.assertEqual(hits1[0]["id"], "policy_invoice")
+            self.assertEqual(hits1[0]["retrieval"], "hybrid_rrf")
+            self.assertEqual(fake.doc_calls, 1)
+            self.assertEqual(fake.query_calls, 1)
+
+            # 二次重复查询 100% 命中 SQLite 本地向量缓存（0 次外部 API 调用）
+            hits2 = rag.search("公司财税凭证怎么领", top_k=2)
+            self.assertEqual(hits2[0]["id"], "policy_invoice")
+            self.assertEqual(fake.doc_calls, 1)
+            self.assertEqual(fake.query_calls, 1)
+
+            # 模拟跨境网络超时：自动无感退化为纯 BM25，不报错
+            failing = FakeEmbedding(fail=True)
+            rag_fb = LocalKnowledgeRAG(p / "kb.json", embedding_provider=failing, vector_cache_path=p / "vec2.db")
+            hits_fb = rag_fb.search("退货有运费险吗", top_k=2)
+            self.assertEqual(hits_fb[0]["id"], "policy_return")
+            self.assertEqual(hits_fb[0]["retrieval"], "bm25")
+
+        # 校验 GeminiEmbeddingProvider 请求格式（v2 前缀 vs v1 taskType）
+        p_v2 = GeminiEmbeddingProvider(api_key="dummy", model="gemini-embedding-2", output_dimensionality=768)
+        req_v2 = p_v2._build_single_request("运费险", is_query=True)
+        self.assertNotIn("taskType", req_v2)
+        self.assertEqual(req_v2["outputDimensionality"], 768)
+        self.assertIn("task: search result | query:", req_v2["content"]["parts"][0]["text"])
+
+        p_v1 = GeminiEmbeddingProvider(api_key="dummy", model="gemini-embedding-001", output_dimensionality=768)
+        req_v1 = p_v1._build_single_request("运费险", is_query=True)
+        self.assertEqual(req_v1["taskType"], "RETRIEVAL_QUERY")
 
 
 class TestLangGraphWorkflowAndNativeHITL(unittest.IsolatedAsyncioTestCase):

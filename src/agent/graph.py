@@ -117,10 +117,14 @@ class LangGraphEcomAgent:
         self._checkpoints_db_path = checkpoints_db_path or (
             settings.checkpoints_db_path if settings else Path("data/checkpoints.db")
         )
+        # 默认复用主模型（MiniMax-M3 原生支持多模态图片理解）；若单独配置了 VISION_* 则优先使用独立视觉模型
+        vision_base = (settings.vision_base_url or settings.llm_base_url) if settings else ""
+        vision_key = (settings.vision_api_key or settings.llm_api_key) if settings else ""
+        vision_model = (settings.vision_model or settings.llm_model) if settings else ""
         self.image_analyzer = ImageAnalyzer(
-            base_url=settings.vision_base_url if settings else "",
-            api_key=settings.vision_api_key if settings else "",
-            model=settings.vision_model if settings else "",
+            base_url=vision_base if (settings and settings.enable_vision) else "",
+            api_key=vision_key if (settings and settings.enable_vision) else "",
+            model=vision_model if (settings and settings.enable_vision) else "",
         )
         self._exit_stack: AsyncExitStack | None = None
         self._checkpointer: Any = InMemorySaver()
