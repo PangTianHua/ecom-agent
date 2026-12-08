@@ -40,10 +40,17 @@ class Settings:
     # 人工审批与转人工通知配置
     enable_local_os_notify: bool
     alert_webhook_url: str
-    # 可选多模态图片视觉识别配置（支持任意 OpenAI 兼容 Vision 接口，留空自动优雅降级）
+    # 多模态图片视觉识别（默认启用并复用 MiniMax-M3 主模型，也可独立指定其他 Vision 模型）
+    enable_vision: bool
     vision_base_url: str
     vision_api_key: str
     vision_model: str
+    # Google Gemini 在线嵌入模型配置（配置 GEMINI_API_KEY 后自动启用 Hybrid BM25+Vector RRF 检索）
+    gemini_api_key: str
+    gemini_base_url: str
+    gemini_embedding_model: str
+    gemini_embedding_dims: int
+    gemini_proxy_url: str
 
     @property
     def db_path(self) -> Path:
@@ -56,6 +63,10 @@ class Settings:
     @property
     def memory_store_db_path(self) -> Path:
         return self.data_dir / "memory_store.db"
+
+    @property
+    def rag_vectors_db_path(self) -> Path:
+        return self.data_dir / "rag_vectors.db"
 
     @property
     def is_wechat_live(self) -> bool:
@@ -95,9 +106,15 @@ def load_settings() -> Settings:
         memory_ttl_days=int(os.getenv("MEMORY_TTL_DAYS", "30")),
         enable_local_os_notify=_env_bool("ENABLE_LOCAL_OS_NOTIFY", True),
         alert_webhook_url=os.getenv("ALERT_WEBHOOK_URL", "").strip(),
+        enable_vision=_env_bool("ENABLE_VISION", True),
         vision_base_url=os.getenv("VISION_BASE_URL", "").strip(),
         vision_api_key=os.getenv("VISION_API_KEY", "").strip(),
         vision_model=os.getenv("VISION_MODEL", "").strip(),
+        gemini_api_key=(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip(),
+        gemini_base_url=os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").strip(),
+        gemini_embedding_model=os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-2").strip(),
+        gemini_embedding_dims=int(os.getenv("GEMINI_EMBEDDING_DIMS", "768")),
+        gemini_proxy_url=(os.getenv("GEMINI_PROXY_URL") or os.getenv("HTTPS_PROXY") or "").strip(),
     )
 
 

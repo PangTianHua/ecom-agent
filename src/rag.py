@@ -1,29 +1,155 @@
+from __future__ import annotations
+
+import hashlib
 import json
 import math
 import re
+import sqlite3
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+import httpx
 
 
 class EmbeddingProvider(ABC):
     """
-    预留在线/本地向量嵌入模型扩展接口（如后续接入 Google Gemini gemini-embedding-2）。
-    接入后可与现有 BM25 词法召回做 RRF 混合检索（Hybrid RAG），网络异常自动降级纯 BM25。
+    向量嵌入模型扩展接口（内置 Google Gemini 在线实现 GeminiEmbeddingProvider）。
+    与现有 BM25 词法召回做 RRF 混合检索（Hybrid RAG），网络异常自动无感降级纯 BM25。
     """
 
     @property
     @abstractmethod
     def model_name(self) -> str:
-        """返回嵌入模型标识（用于向量缓存命名空间隔离）"""
+        """返回嵌入模型 + 维度命名空间标识（用于本地向量缓存隔离）"""
 
     @abstractmethod
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        """批量编码知识库文档"""
+    def embed_documents(self, docs: list[dict[str, str]]) -> list[list[float]]:
+        """批量编码知识库文档，每项含 title 与 text"""
 
     @abstractmethod
     def embed_query(self, text: str) -> list[float]:
         """编码单条用户查询"""
+
+
+def _l2_normalize(vec: list[float]) -> list[float]:
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm <= 1e-12:
+        return vec
+    return [v / norm for v in vec]
+
+
+def _dot(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    return sum(x * y for x, y in zip(a, b))
+
+
+class GeminiEmbeddingProvider(EmbeddingProvider):
+    """
+    Google Gemini 在线文本嵌入模型（基于官方 REST v1beta，零额外重型 SDK 依赖）：
+    - 默认模型：gemini-embedding-2（8,192 tokens，支持 MRL outputDimensionality=768 降维并自动归一化，使用官方文本指令前缀）
+    - 兼容模型：gemini-embedding-001（2,048 tokens，原生 taskType + 手动 L2 归一化）
+    - 支持中国大陆显式代理配置（GEMINI_PROXY_URL）与短超时防阻塞（默认 6 秒）
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = "gemini-embedding-2",
+        output_dimensionality: int = 768,
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        proxy_url: str = "",
+        timeout_s: float = 6.0,
+    ) -> None:
+        self.api_key = api_key.strip()
+        self.model = model.strip().removeprefix("models/")
+        self.output_dimensionality = int(output_dimensionality or 768)
+        self.base_url = base_url.strip().rstrip("/")
+        self.proxy_url = proxy_url.strip()
+        self.timeout_s = timeout_s
+
+    @property
+    def is_v2(self) -> bool:
+        return "embedding-2" in self.model
+
+    @property
+    def model_name(self) -> str:
+        return f"{self.model}:{self.output_dimensionality}"
+
+    def _client_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"timeout": self.timeout_s}
+        if self.proxy_url:
+            kwargs["proxy"] = self.proxy_url
+        return kwargs
+
+    def _build_single_request(self, text: str, *, is_query: bool, title: str = "") -> dict[str, Any]:
+        if self.is_v2:
+            # gemini-embedding-2 不支持 taskType 参数，官方推荐文本指令前缀
+            if is_query:
+                formatted = f"task: search result | query: {text}"
+            else:
+                formatted = f"task: search result | title: {title or 'none'} | text: {text}"
+            payload: dict[str, Any] = {
+                "model": f"models/{self.model}",
+                "content": {"parts": [{"text": formatted}]},
+                "outputDimensionality": self.output_dimensionality,
+            }
+            return payload
+
+        # gemini-embedding-001 原生支持 taskType 与 title
+        payload = {
+            "model": f"models/{self.model}",
+            "content": {"parts": [{"text": text}]},
+            "taskType": "RETRIEVAL_QUERY" if is_query else "RETRIEVAL_DOCUMENT",
+            "outputDimensionality": self.output_dimensionality,
+        }
+        if not is_query and title:
+            payload["title"] = title
+        return payload
+
+    def embed_query(self, text: str) -> list[float]:
+        url = f"{self.base_url}/models/{self.model}:embedContent"
+        headers = {
+            "x-goog-api-key": self.api_key,
+            "Content-Type": "application/json",
+        }
+        payload = self._build_single_request(text, is_query=True)
+        with httpx.Client(**self._client_kwargs()) as client:
+            resp = client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        values = (data.get("embedding") or {}).get("values") or []
+        return _l2_normalize([float(x) for x in values])
+
+    def embed_documents(self, docs: list[dict[str, str]]) -> list[list[float]]:
+        if not docs:
+            return []
+        headers = {
+            "x-goog-api-key": self.api_key,
+            "Content-Type": "application/json",
+        }
+        all_vectors: list[list[float]] = []
+        # Gemini 批量接口单次上限 100 条
+        batch_url = f"{self.base_url}/models/{self.model}:batchEmbedContents"
+        with httpx.Client(**self._client_kwargs()) as client:
+            for start in range(0, len(docs), 100):
+                chunk = docs[start : start + 100]
+                requests_list = [
+                    self._build_single_request(d.get("text", ""), is_query=False, title=d.get("title", ""))
+                    for d in chunk
+                ]
+                resp = client.post(batch_url, headers=headers, json={"requests": requests_list})
+                resp.raise_for_status()
+                data = resp.json()
+                embeddings = data.get("embeddings") or []
+                for emb in embeddings:
+                    vals = emb.get("values") or []
+                    all_vectors.append(_l2_normalize([float(x) for x in vals]))
+        return all_vectors
 
 
 DEFAULT_KNOWLEDGE_DOCS: list[dict[str, Any]] = [
@@ -105,15 +231,130 @@ def _tokenize_zh(text: str) -> list[str]:
     return tokens
 
 
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class _SqliteVectorCache:
+    """本地持久化向量缓存（文档向量按内容 SHA-256 增量更新；高频 Query 向量本地缓存 0ms 复用）"""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._conn() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS doc_vectors (
+                    doc_id TEXT NOT NULL,
+                    model_ns TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    vector_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (doc_id, model_ns)
+                );
+                CREATE TABLE IF NOT EXISTS query_vectors (
+                    query_hash TEXT NOT NULL,
+                    model_ns TEXT NOT NULL,
+                    vector_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (query_hash, model_ns)
+                );
+                """
+            )
+
+    @contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_doc_vectors(self, model_ns: str) -> dict[str, tuple[str, list[float]]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT doc_id, content_hash, vector_json FROM doc_vectors WHERE model_ns = ?",
+                (model_ns,),
+            ).fetchall()
+        return {r["doc_id"]: (r["content_hash"], json.loads(r["vector_json"])) for r in rows}
+
+    def put_doc_vector(self, doc_id: str, model_ns: str, content_hash: str, vector: list[float]) -> None:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO doc_vectors (doc_id, model_ns, content_hash, vector_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(doc_id, model_ns) DO UPDATE SET
+                    content_hash = excluded.content_hash,
+                    vector_json = excluded.vector_json,
+                    updated_at = excluded.updated_at
+                """,
+                (doc_id, model_ns, content_hash, json.dumps(vector), ts),
+            )
+
+    def get_query_vector(self, query_hash: str, model_ns: str) -> list[float] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT vector_json FROM query_vectors WHERE query_hash = ? AND model_ns = ?",
+                (query_hash, model_ns),
+            ).fetchone()
+        return json.loads(row["vector_json"]) if row else None
+
+    def put_query_vector(self, query_hash: str, model_ns: str, vector: list[float]) -> None:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO query_vectors (query_hash, model_ns, vector_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(query_hash, model_ns) DO UPDATE SET
+                    vector_json = excluded.vector_json,
+                    updated_at = excluded.updated_at
+                """,
+                (query_hash, model_ns, json.dumps(vector), ts),
+            )
+            # 最多保留最近 500 条高频 Query 缓存
+            conn.execute(
+                "DELETE FROM query_vectors WHERE rowid NOT IN (SELECT rowid FROM query_vectors ORDER BY updated_at DESC LIMIT 500)"
+            )
+
+
 class LocalKnowledgeRAG:
     """
-    轻量零依赖本地电商知识库检索引擎（BM25-like + Tag 加权）。
-    首次启动自动在 data/knowledge_base.json 落盘，支持商家随时编辑扩展，无需向量数据库即可秒级检索。
+    本地电商知识库混合检索引擎：
+    - 未配置 EmbeddingProvider 时：纯 Python BM25 + 中文 2-gram + Tag 加权（<1ms，零依赖）
+    - 配置 GeminiEmbeddingProvider 时：BM25 + Gemini Dense Vector 双路 RRF 融合（k=60, w_bm25=0.45, w_dense=0.55），
+      配合 SQLite 本地文档/Query 向量缓存；跨境网络异常时自动无感降级纯 BM25，永不中断客服。
     """
 
-    def __init__(self, kb_path: Path) -> None:
+    RRF_K = 60.0
+    W_BM25 = 0.45
+    W_DENSE = 0.55
+
+    def __init__(
+        self,
+        kb_path: Path,
+        *,
+        embedding_provider: EmbeddingProvider | None = None,
+        vector_cache_path: Path | None = None,
+    ) -> None:
         self.kb_path = kb_path
+        self.embedding_provider = embedding_provider
+        self._vector_cache = (
+            _SqliteVectorCache(vector_cache_path or (kb_path.parent / "rag_vectors.db"))
+            if embedding_provider is not None
+            else None
+        )
         self._ensure_kb_file()
+
+    @property
+    def mode_name(self) -> str:
+        if self.embedding_provider is not None:
+            return f"hybrid_rrf({self.embedding_provider.model_name})"
+        return "bm25_2gram_tag"
 
     def _ensure_kb_file(self) -> None:
         self.kb_path.parent.mkdir(parents=True, exist_ok=True)
@@ -133,11 +374,10 @@ class LocalKnowledgeRAG:
             pass
         return DEFAULT_KNOWLEDGE_DOCS
 
-    def search(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
-        docs = self.load_docs()
+    def _bm25_rank(self, query: str, docs: list[dict[str, Any]]) -> list[tuple[float, dict[str, Any]]]:
         q_tokens = _tokenize_zh(query)
         if not q_tokens:
-            return docs[:top_k]
+            return [(1.0, d) for d in docs]
 
         q_set = set(q_tokens)
         n_docs = max(len(docs), 1)
@@ -167,19 +407,102 @@ class LocalKnowledgeRAG:
                     continue
                 idf = math.log(1.0 + (n_docs - df.get(qt, 0) + 0.5) / (df.get(qt, 0) + 0.5))
                 freq = tf[qt]
-                # 2-gram 词匹配权重更高
                 weight = 1.8 if len(qt) >= 2 else 0.7
                 score += weight * idf * (freq * (k1 + 1)) / (freq + k1 * (1 - b + b * dl / avg_len))
 
-            # Tag 直接命中加权
             for tag in doc.get("tags", []):
                 if tag and tag.lower() in query.lower():
                     score += 3.5
 
             if score > 0:
-                scored.append((round(score, 3), doc))
+                scored.append((round(score, 4), doc))
 
         scored.sort(key=lambda x: x[0], reverse=True)
+        return scored
+
+    def _dense_rank(self, query: str, docs: list[dict[str, Any]]) -> list[tuple[float, dict[str, Any]]]:
+        assert self.embedding_provider is not None and self._vector_cache is not None
+        ns = self.embedding_provider.model_name
+        cached = self._vector_cache.get_doc_vectors(ns)
+
+        # 1. 增量检查文档向量，仅变更或新增文档才调在线 Embedding API
+        missing_docs: list[tuple[str, str, dict[str, str]]] = []
+        doc_vec_map: dict[str, list[float]] = {}
+        for doc in docs:
+            doc_id = str(doc.get("id", ""))
+            title = str(doc.get("title", ""))
+            body = f"{' '.join(doc.get('tags', []))} {doc.get('content', '')}".strip()
+            h = _sha256(f"{title}\n{body}")
+            if doc_id in cached and cached[doc_id][0] == h:
+                doc_vec_map[doc_id] = cached[doc_id][1]
+            else:
+                missing_docs.append((doc_id, h, {"title": title, "text": body}))
+
+        if missing_docs:
+            vectors = self.embedding_provider.embed_documents([item[2] for item in missing_docs])
+            for (doc_id, h, _), vec in zip(missing_docs, vectors):
+                if vec:
+                    self._vector_cache.put_doc_vector(doc_id, ns, h, vec)
+                    doc_vec_map[doc_id] = vec
+
+        # 2. 归一化 Query 并命中本地缓存（高频问题 0ms 网络延迟）
+        norm_q = re.sub(r"[\s，。！？!?,~～]+", "", query.strip().lower())
+        q_hash = _sha256(norm_q or query.strip())
+        q_vec = self._vector_cache.get_query_vector(q_hash, ns)
+        if q_vec is None:
+            q_vec = self.embedding_provider.embed_query(query.strip())
+            if q_vec:
+                self._vector_cache.put_query_vector(q_hash, ns, q_vec)
+
+        if not q_vec:
+            return []
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for doc in docs:
+            vec = doc_vec_map.get(str(doc.get("id", "")))
+            if not vec:
+                continue
+            sim = _dot(q_vec, vec)
+            scored.append((round(sim, 4), doc))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return scored
+
+    def search(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
+        docs = self.load_docs()
+        bm25_ranked = self._bm25_rank(query, docs)
+
+        if self.embedding_provider is not None and query.strip():
+            try:
+                dense_ranked = self._dense_rank(query, docs)
+                if dense_ranked:
+                    rrf_scores: dict[str, float] = {}
+                    doc_by_id = {str(d.get("id", "")): d for d in docs}
+
+                    for rank, (_, d) in enumerate(bm25_ranked, start=1):
+                        did = str(d.get("id", ""))
+                        rrf_scores[did] = rrf_scores.get(did, 0.0) + self.W_BM25 / (self.RRF_K + rank)
+
+                    for rank, (_, d) in enumerate(dense_ranked, start=1):
+                        did = str(d.get("id", ""))
+                        rrf_scores[did] = rrf_scores.get(did, 0.0) + self.W_DENSE / (self.RRF_K + rank)
+
+                    fused = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)
+                    return [
+                        {
+                            "id": did,
+                            "title": doc_by_id[did].get("title", ""),
+                            "category": doc_by_id[did].get("category", ""),
+                            "content": doc_by_id[did].get("content", ""),
+                            "score": round(score, 5),
+                            "retrieval": "hybrid_rrf",
+                        }
+                        for did, score in fused[:top_k]
+                        if did in doc_by_id
+                    ]
+            except Exception:
+                # 跨境网络波动或限流时自动无感降级纯 BM25，保障客服永不中断
+                pass
+
         return [
             {
                 "id": d.get("id", ""),
@@ -187,6 +510,7 @@ class LocalKnowledgeRAG:
                 "category": d.get("category", ""),
                 "content": d.get("content", ""),
                 "score": s,
+                "retrieval": "bm25",
             }
-            for s, d in scored[:top_k]
+            for s, d in bm25_ranked[:top_k]
         ]
