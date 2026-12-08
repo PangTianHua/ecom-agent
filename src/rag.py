@@ -1,8 +1,29 @@
 import json
 import math
 import re
+from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
+
+
+class EmbeddingProvider(ABC):
+    """
+    预留在线/本地向量嵌入模型扩展接口（如后续接入 Google Gemini gemini-embedding-2）。
+    接入后可与现有 BM25 词法召回做 RRF 混合检索（Hybrid RAG），网络异常自动降级纯 BM25。
+    """
+
+    @property
+    @abstractmethod
+    def model_name(self) -> str:
+        """返回嵌入模型标识（用于向量缓存命名空间隔离）"""
+
+    @abstractmethod
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        """批量编码知识库文档"""
+
+    @abstractmethod
+    def embed_query(self, text: str) -> list[float]:
+        """编码单条用户查询"""
 
 
 DEFAULT_KNOWLEDGE_DOCS: list[dict[str, Any]] = [

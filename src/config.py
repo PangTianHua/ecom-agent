@@ -8,6 +8,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class Settings:
     port: int
@@ -23,10 +30,28 @@ class Settings:
     llm_base_url: str
     llm_api_key: str
     llm_model: str
+    # LangGraph & 安全治理参数
+    auto_refund_limit: float
+    daily_token_budget: int
+    tool_timeout_seconds: float
+    max_tool_rounds: int
+    max_tool_calls_per_turn: int
+    memory_ttl_days: int
+    # 人工审批与转人工通知配置
+    enable_local_os_notify: bool
+    alert_webhook_url: str
 
     @property
     def db_path(self) -> Path:
         return self.data_dir / "ecom_agent.db"
+
+    @property
+    def checkpoints_db_path(self) -> Path:
+        return self.data_dir / "checkpoints.db"
+
+    @property
+    def memory_store_db_path(self) -> Path:
+        return self.data_dir / "memory_store.db"
 
     @property
     def is_wechat_live(self) -> bool:
@@ -55,9 +80,17 @@ def load_settings() -> Settings:
         debounce_seconds=float(os.getenv("DEBOUNCE_SECONDS", "2.0")),
         rate_limit_per_min=int(os.getenv("RATE_LIMIT_PER_MIN", "60")),
         llm_provider=os.getenv("LLM_PROVIDER", "minimax").strip(),
-        llm_base_url=os.getenv("LLM_BASE_URL", "https://api.minimaxi.com/v1").strip(),
+        llm_base_url=os.getenv("LLM_BASE_URL", "https://api.minimax.cn/v1").strip(),
         llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
-        llm_model=os.getenv("LLM_MODEL", "MiniMax-M2.5").strip(),
+        llm_model=os.getenv("LLM_MODEL", "MiniMax-M3").strip(),
+        auto_refund_limit=float(os.getenv("AUTO_REFUND_LIMIT", "100.0")),
+        daily_token_budget=int(os.getenv("DAILY_TOKEN_BUDGET", "500000")),
+        tool_timeout_seconds=float(os.getenv("TOOL_TIMEOUT_SECONDS", "10.0")),
+        max_tool_rounds=int(os.getenv("MAX_TOOL_ROUNDS", "4")),
+        max_tool_calls_per_turn=int(os.getenv("MAX_TOOL_CALLS_PER_TURN", "8")),
+        memory_ttl_days=int(os.getenv("MEMORY_TTL_DAYS", "30")),
+        enable_local_os_notify=_env_bool("ENABLE_LOCAL_OS_NOTIFY", True),
+        alert_webhook_url=os.getenv("ALERT_WEBHOOK_URL", "").strip(),
     )
 
 

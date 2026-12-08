@@ -3,19 +3,20 @@ import json
 import time
 import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
-from pathlib import Path
+from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel
 
-from src.agent import EcomAgent
+from src.agent import ALLOWED_MEMORY_SLOTS, CardPayload, LangGraphEcomAgent
 from src.channels.base import ChannelAdapter
 from src.channels.mock_shop import MockShopAdapter
 from src.channels.wechat_crypto import WeChatCrypto, WeChatCryptoError
 from src.channels.wechat_shop import WeChatShopAdapter
 from src.config import BASE_DIR, settings
+from src.notifier import StaffNotifier
 from src.orchestrator import SessionOrchestrator
 from src.rag import LocalKnowledgeRAG
 from src.storage import (
@@ -25,8 +26,6 @@ from src.storage import (
     Storage,
     now_iso,
 )
-
-app = FastAPI(title="微信小店智能客服 Agent (Phase 2)", version="0.3.0")
 
 storage = Storage(settings.db_path)
 rag = LocalKnowledgeRAG(settings.data_dir / "knowledge_base.json")
@@ -38,13 +37,46 @@ def _build_adapter() -> ChannelAdapter:
     return MockShopAdapter()
 
 
+def _is_daily_budget_exceeded() -> bool:
+    if settings.daily_token_budget <= 0:
+        return False
+    usage = storage.get_daily_usage()
+    return int(usage.get("total_tokens", 0) or 0) >= settings.daily_token_budget
+
+
 adapter = _build_adapter()
-agent = EcomAgent(adapter, settings=settings, rag=rag)
+notifier = StaffNotifier(
+    enable_local_os_notify=settings.enable_local_os_notify,
+    alert_webhook_url=settings.alert_webhook_url,
+)
+agent = LangGraphEcomAgent(
+    adapter,
+    settings=settings,
+    rag=rag,
+    budget_checker=_is_daily_budget_exceeded,
+)
 orchestrator = SessionOrchestrator(
     storage=storage,
     adapter=adapter,
     agent=agent,
+    notifier=notifier,
     debounce_seconds=settings.debounce_seconds,
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await agent.startup()
+    try:
+        yield
+    finally:
+        await agent.shutdown()
+
+
+app = FastAPI(
+    title="微信小店智能客服 Agent (LangGraph v1.x)",
+    version="0.3.0",
+    lifespan=lifespan,
 )
 
 wechat_crypto = (
@@ -87,16 +119,25 @@ def _parse_payload(raw_text: str) -> dict[str, Any]:
     return {"raw": stripped}
 
 
-def _extract_wechat_kf_event(data: dict[str, Any]) -> tuple[str, str, str, str]:
+def _find_card_dict(src: dict[str, Any], data: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any] | None:
+    for k in keys:
+        if isinstance(src.get(k), dict):
+            return src[k]
+        if isinstance(data.get(k), dict):
+            return data[k]
+    return None
+
+
+def _extract_wechat_kf_event(data: dict[str, Any]) -> tuple[str, str, str, str, CardPayload | None]:
     """
-    提取微信小店事件类型与买家客服消息内容（兼容 commkf_send_msg_to_kf 顶层及嵌套结构）。
-    支持：text、voice（语音转文字 translated_msg）、product_share、order_share、image。
-    返回: (event_name, buyer_openid, text_content, msg_id)
+    提取微信小店事件类型、买家客服消息与结构化卡片载荷（兼容 commkf_send_msg_to_kf 顶层及嵌套结构）。
+    支持：text、voice（语音转文字 translated_msg）、商品卡片（product_share/product_info/product_card/miniprogrampage）、
+    订单卡片（order_share/order_info/order_card）、image。
+    返回: (event_name, buyer_openid, text_content, msg_id, card_payload)
     """
     event = str(data.get("Event") or data.get("event") or "")
     msg_type = str(data.get("msg_type") or data.get("MsgType") or data.get("msgtype") or "")
 
-    # 微信小店部分回调字段可能位于顶层，也可能嵌套在 kf_msg / msg_info / msg 中
     nested = None
     for key in ("kf_msg", "msg_info", "msg", "commkf_msg"):
         if isinstance(data.get(key), dict):
@@ -126,6 +167,11 @@ def _extract_wechat_kf_event(data: dict[str, Any]) -> tuple[str, str, str, str]:
     )
 
     text = ""
+    card: CardPayload | None = None
+
+    prod_card = _find_card_dict(src, data, ("product_share", "product_info", "product_card", "miniprogrampage"))
+    order_card = _find_card_dict(src, data, ("order_share", "order_info", "order_card"))
+
     if isinstance(src.get("text"), dict) and src["text"].get("content"):
         text = str(src["text"]["content"])
     elif isinstance(data.get("text"), dict) and data["text"].get("content"):
@@ -138,19 +184,32 @@ def _extract_wechat_kf_event(data: dict[str, Any]) -> tuple[str, str, str, str]:
         text = f"[语音转文字] {src['voice']['translated_msg']}"
     elif isinstance(data.get("voice"), dict) and data["voice"].get("translated_msg"):
         text = f"[语音转文字] {data['voice']['translated_msg']}"
-    elif isinstance(src.get("product_share"), dict) or isinstance(data.get("product_share"), dict):
-        ps = src.get("product_share") if isinstance(src.get("product_share"), dict) else data.get("product_share")
-        pid = (ps or {}).get("product_id", "")
-        text = f"[买家分享了商品卡片，商品ID: {pid}] 请帮我介绍一下这个商品的价格和库存。"
-    elif isinstance(src.get("order_share"), dict) or isinstance(data.get("order_share"), dict):
-        os_obj = src.get("order_share") if isinstance(src.get("order_share"), dict) else data.get("order_share")
-        oid = (os_obj or {}).get("order_id", "")
-        text = f"[买家分享了订单卡片，订单号: {oid}] 请帮我查一下这笔订单的状态。"
+    elif prod_card is not None:
+        pid = str(prod_card.get("product_id") or prod_card.get("spu_id") or prod_card.get("id") or "")
+        title = str(prod_card.get("title") or prod_card.get("name") or "")
+        card = CardPayload(
+            card_type="product",
+            product_id=pid,
+            title=title,
+            raw_preview=json.dumps(prod_card, ensure_ascii=False)[:300],
+        )
+        title_part = f"「{title}」" if title else ""
+        text = f"📦 [买家发送了商品卡片{title_part}，商品ID: {pid or '未携带'}] 请帮我查一下这个商品的最新价格、规格和库存。"
+    elif order_card is not None:
+        oid = str(order_card.get("order_id") or order_card.get("id") or "")
+        title = str(order_card.get("title") or order_card.get("product_name") or "")
+        card = CardPayload(
+            card_type="order",
+            order_id=oid,
+            title=title,
+            raw_preview=json.dumps(order_card, ensure_ascii=False)[:300],
+        )
+        text = f"🧾 [买家发送了订单卡片，订单号: {oid or '未携带'}] 请帮我查一下这笔订单的最新状态和物流。"
     elif msg_type == "image" or isinstance(src.get("image"), dict) or isinstance(data.get("image"), dict):
         text = "[买家发送了一张图片，请用文字简要说明您遇到的问题或直接回复转人工]"
 
     event_label = event or msg_type or "unknown"
-    return event_label, buyer_id, text.strip(), msg_id
+    return event_label, buyer_id, text.strip(), msg_id, card
 
 
 # ---------------- Request Models ----------------
@@ -158,8 +217,13 @@ def _extract_wechat_kf_event(data: dict[str, Any]) -> tuple[str, str, str, str]:
 
 class BuyerSendRequest(BaseModel):
     buyer_id: str = "buyer_demo_001"
-    message: str
+    message: str = ""
     bypass_debounce: bool = False
+    # 模拟买家端支持直接发送结构化商品/订单卡片，与真实微信小店行为一致
+    card_type: str = ""  # "" | "product" | "order"
+    product_id: str = ""
+    order_id: str = ""
+    card_title: str = ""
 
 
 class StaffReplyRequest(BaseModel):
@@ -174,8 +238,22 @@ class StaffStateRequest(BaseModel):
 
 
 class ApprovalDecisionRequest(BaseModel):
-    decision: str  # APPROVE | REJECT
+    decision: str  # APPROVE | REJECT | ESCALATE
     note: str = ""
+
+
+class StaffRemarkRequest(BaseModel):
+    remark: str = ""
+    note: str = ""
+
+
+class ResetSessionRequest(BaseModel):
+    clear_long_term: bool = False
+
+
+class MemorySlotRequest(BaseModel):
+    slot_key: str
+    value: str
 
 
 # ---------------- Public & Webhook Endpoints ----------------
@@ -188,19 +266,40 @@ async def home() -> str:
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
+    tools_desc = agent.registry.describe_extensions()
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "phase": "Phase 2",
+        "version": "0.3.0",
+        "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,
         "llm_model": settings.llm_model,
         "llm_configured": agent.llm_enabled,
+        "rag_mode": "bm25_2gram_tag",
         "rag_docs": len(rag.load_docs()),
         "debounce_seconds": settings.debounce_seconds,
+        "daily_usage": storage.get_daily_usage(),
+        "daily_token_budget": settings.daily_token_budget,
+        "budget_exceeded": _is_daily_budget_exceeded(),
+        "active_tools": sum(1 for t in tools_desc if t["enabled"] and not t["extension_slot"]),
+        "extension_slots": sum(1 for t in tools_desc if t["extension_slot"]),
+        "local_os_notify": settings.enable_local_os_notify,
         "port": settings.port,
         "time": now_iso(),
     }
+
+
+@app.get("/api/graph/mermaid", response_class=PlainTextResponse)
+async def graph_mermaid() -> str:
+    """实时导出当前编译后 LangGraph StateGraph 的 Mermaid 拓扑源码"""
+    return agent.export_mermaid()
+
+
+@app.get("/api/tools")
+async def list_tools() -> dict[str, Any]:
+    """查看所有已注册的业务工具与未来预留扩展位"""
+    return {"tools": agent.registry.describe_extensions()}
 
 
 @app.get("/webhook/wechat", response_class=PlainTextResponse)
@@ -229,8 +328,8 @@ async def wechat_callback(
     """
     微信小店消息推送回调（POST）：
     1. 支持安全模式 AES-256-CBC 验签与解密
-    2. 按 Event 字段分流（只将客服消息交由会话编排器）
-    3. 后台异步处理，主线程 5 秒内极速返回 "success"
+    2. 提取文本、语音转文字与结构化商品/订单卡片
+    3. 按 Event 分流，后台异步送入会话编排器与 LangGraph，5 秒内极速 ACK
     """
     client_ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "unknown")
     raw_body = (await request.body()).decode("utf-8", errors="replace")
@@ -241,7 +340,6 @@ async def wechat_callback(
         storage.add_event("webhook_parse_error", client_ip, {"error": str(exc), "raw": raw_body[:300]})
         return "success"
 
-    # 若包含 Encrypt 字段，走微信安全模式验签与 AES 解密
     encrypted = envelope.get("Encrypt") or envelope.get("encrypt")
     if encrypted:
         if not wechat_crypto:
@@ -261,21 +359,20 @@ async def wechat_callback(
     else:
         payload = envelope
 
-    event_name, buyer_id, text, msg_id = _extract_wechat_kf_event(payload)
+    event_name, buyer_id, text, msg_id, card = _extract_wechat_kf_event(payload)
     event_detail: dict[str, Any] = {
         "event": event_name,
         "buyer_id": buyer_id,
         "msg_id": msg_id,
         "has_text": bool(text),
+        "card_type": card.card_type if card else "",
         "keys": list(payload.keys())[:20],
     }
     if event_name == "commkf_send_msg_to_kf":
-        # 保留自研客服回调的原始脱敏结构快照，便于核对字段格式
         event_detail["raw_preview"] = json.dumps(payload, ensure_ascii=False)[:600]
     storage.add_event("webhook_received", client_ip, event_detail)
 
-    # EventDispatcher 分流：仅处理客服消息事件，订单/售后系统通知只落审计日志不送大模型
-    is_kf_event = event_name in ("commkf_send_msg_to_kf", "text", "kf_msg_or_event") or bool(text)
+    is_kf_event = event_name in ("commkf_send_msg_to_kf", "text", "kf_msg_or_event") or bool(text) or card is not None
     if is_kf_event and buyer_id and text:
         asyncio.create_task(
             orchestrator.handle_incoming_buyer_message(
@@ -283,6 +380,7 @@ async def wechat_callback(
                 text=text,
                 channel="wechat",
                 msg_id=msg_id,
+                card=card,
             )
         )
 
@@ -296,26 +394,45 @@ async def wechat_callback(
 async def buyer_send(payload: BuyerSendRequest, request: Request) -> dict[str, Any]:
     client_ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "unknown")
     _check_rate_limit(client_ip)
+
+    card: CardPayload | None = None
     text = payload.message.strip()
+
+    if payload.card_type == "product":
+        pid = payload.product_id.strip()
+        card = CardPayload(card_type="product", product_id=pid, title=payload.card_title.strip())
+        if not text:
+            title_part = f"「{card.title}」" if card.title else ""
+            text = f"📦 [买家发送了商品卡片{title_part}，商品ID: {pid or '自动匹配'}] 请帮我查一下这个商品的价格和库存。"
+    elif payload.card_type == "order":
+        oid = payload.order_id.strip()
+        card = CardPayload(card_type="order", order_id=oid, title=payload.card_title.strip())
+        if not text:
+            text = f"🧾 [买家发送了订单卡片，订单号: {oid or '未携带'}] 请帮我查一下这笔订单的状态和物流。"
+
     if not text:
         raise HTTPException(status_code=400, detail="消息不能为空")
 
-    res = await orchestrator.handle_incoming_buyer_message(
+    return await orchestrator.handle_incoming_buyer_message(
         buyer_id=payload.buyer_id.strip() or "buyer_demo_001",
         text=text,
         channel="web_sim",
         bypass_debounce=payload.bypass_debounce,
+        card=card,
     )
-    return res
 
 
 @app.get("/api/staff/sessions")
 async def staff_list_sessions() -> dict[str, Any]:
     return {
+        "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_model": settings.llm_model if agent.llm_enabled else "rule_fallback",
         "llm_configured": agent.llm_enabled,
         "debounce_seconds": settings.debounce_seconds,
+        "daily_usage": storage.get_daily_usage(),
+        "daily_token_budget": settings.daily_token_budget,
+        "budget_exceeded": _is_daily_budget_exceeded(),
         "sessions": storage.list_sessions(),
         "pending_approvals": storage.list_approvals(status="PENDING"),
         "all_approvals": storage.list_approvals(),
@@ -328,7 +445,35 @@ async def staff_get_messages(buyer_id: str) -> dict[str, Any]:
     return {
         "session": session,
         "messages": storage.list_messages(buyer_id, limit=100),
+        "memories": agent.memory_store.list_buyer_memories(buyer_id, include_expired=False),
     }
+
+
+@app.get("/api/staff/sessions/{buyer_id}/memories")
+async def staff_list_memories(buyer_id: str) -> dict[str, Any]:
+    return {
+        "buyer_id": buyer_id,
+        "allowed_slots": ALLOWED_MEMORY_SLOTS,
+        "memories": agent.memory_store.list_buyer_memories(buyer_id, include_expired=False),
+    }
+
+
+@app.post("/api/staff/sessions/{buyer_id}/memories")
+async def staff_put_memory(buyer_id: str, payload: MemorySlotRequest) -> dict[str, Any]:
+    if payload.slot_key not in ALLOWED_MEMORY_SLOTS:
+        raise HTTPException(status_code=400, detail=f"不允许的槽位键，仅支持：{list(ALLOWED_MEMORY_SLOTS.keys())}")
+    saved = agent.memory_store.put_slot(buyer_id, payload.slot_key, payload.value, source="staff")
+    if saved is None:
+        raise HTTPException(status_code=400, detail="记忆内容为空或包含高敏隐私(PII)，已被隐私护栏拦截")
+    storage.add_event("memory_updated_by_staff", buyer_id, {"slot_key": payload.slot_key, "value": saved["value"]})
+    return {"status": "ok", "memory": saved}
+
+
+@app.delete("/api/staff/sessions/{buyer_id}/memories/{slot_key}")
+async def staff_delete_memory(buyer_id: str, slot_key: str) -> dict[str, Any]:
+    deleted = agent.memory_store.delete_slot(buyer_id, slot_key)
+    storage.add_event("memory_deleted_by_staff", buyer_id, {"slot_key": slot_key, "deleted": deleted})
+    return {"status": "ok", "deleted": deleted}
 
 
 @app.post("/api/staff/sessions/{buyer_id}/reply")
@@ -351,11 +496,34 @@ async def staff_set_state(buyer_id: str, payload: StaffStateRequest) -> dict[str
     return {"status": "ok", "session": session}
 
 
+@app.post("/api/staff/sessions/{buyer_id}/reset")
+async def staff_reset_session(
+    buyer_id: str,
+    payload: ResetSessionRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    """归档保存后清空指定买家短期对话并切换新 LangGraph 线程，可选同步清空长期业务槽位"""
+    clear_lt = bool(payload.clear_long_term) if payload else False
+    res = orchestrator.reset_session(buyer_id, clear_long_term=clear_lt)
+    return {"status": "ok", **res}
+
+
+@app.post("/api/staff/sessions/{buyer_id}/remark")
+async def staff_update_remark(buyer_id: str, payload: StaffRemarkRequest) -> dict[str, Any]:
+    """设置/修改客户备注名与备注信息"""
+    session = storage.update_session_remark(buyer_id, payload.remark, payload.note)
+    storage.add_event(
+        "session_remark_updated",
+        buyer_id,
+        {"remark": session.get("remark", ""), "note": session.get("note", "")},
+    )
+    return {"status": "ok", "session": session}
+
+
 @app.post("/api/staff/approvals/{approval_id}/decide")
 async def staff_decide_approval(approval_id: int, payload: ApprovalDecisionRequest) -> dict[str, Any]:
     decision = payload.decision.upper()
-    if decision not in ("APPROVE", "REJECT"):
-        raise HTTPException(status_code=400, detail="decision 仅支持 APPROVE 或 REJECT")
+    if decision not in ("APPROVE", "REJECT", "ESCALATE"):
+        raise HTTPException(status_code=400, detail="decision 仅支持 APPROVE、REJECT 或 ESCALATE")
     try:
         updated = await orchestrator.staff_decide_approval(approval_id, decision, payload.note)
     except ValueError as exc:
