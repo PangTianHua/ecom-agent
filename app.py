@@ -43,6 +43,9 @@ rag = LocalKnowledgeRAG(
     settings.data_dir / "knowledge_base.json",
     embedding_provider=embedding_provider,
     vector_cache_path=settings.rag_vectors_db_path,
+    daily_call_limit=settings.gemini_embed_daily_limit,
+    rpm_limit=settings.gemini_embed_rpm_limit,
+    daily_char_limit=settings.gemini_embed_daily_char_limit,
 )
 
 
@@ -317,6 +320,7 @@ async def health() -> dict[str, Any]:
         "llm_configured": agent.llm_enabled,
         "rag_mode": rag.mode_name,
         "rag_docs": len(rag.load_docs()),
+        "rag_embed_quota": rag.get_embed_quota_status(),
         "debounce_seconds": settings.debounce_seconds,
         "daily_usage": storage.get_daily_usage(),
         "daily_token_budget": settings.daily_token_budget,
