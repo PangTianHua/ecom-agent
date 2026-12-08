@@ -1,0 +1,26 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Runtime data & SQLite databases
+data/
+*.db
+*.db-journal
+*.db-wal
+*.log
+
+# Python virtualenvs & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Local session notes
+SESSION_HANDOFF.md
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/
