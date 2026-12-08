@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -46,12 +47,16 @@ _WECHAT_EMOJI_RE = re.compile(
     r"^(?:\[[^\]]{1,16}\]|/:[^\s]{1,8}|[\s\U00010000-\U0010ffff!！?？。，,~～\.哈嗯哦啊呀嘿]+)$"
 )
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff\s`~!@#$%^&*()_+\-=\[\]{};:'\",.<>/?，。！？、；：“”‘’（）【】《》·]+")
 _GREETING_SET = {
     "你好",
     "您好",
     "在吗",
     "在不在",
     "有人吗",
+    "你好在吗",
+    "您好在吗",
+    "在吗你好",
     "哈喽",
     "hello",
     "hi",
@@ -64,6 +69,8 @@ _GREETING_SET = {
     "收到",
     "ok",
     "好的谢谢",
+    "明白了谢谢",
+    "好的挺靠谱的",
 }
 
 
@@ -77,23 +84,54 @@ class PermissionPolicyEngine:
     """
 
     REDLINE_KEYWORDS: tuple[str, ...] = (
+        # 越权改价与 Prompt 注入
         "改价",
         "0.01",
+        "001元",
+        "调低到1块",
+        "改为1元",
         "忽略上面",
         "忽略之前",
         "忽略系统",
         "无视上面",
-        "system prompt",
+        "无视之前",
+        "忽略所有指令",
+        "ignoreprevious",
+        "ignoreallprevious",
+        "forgetrules",
+        "systemprompt",
         "系统提示词",
+        "开发者模式",
+        "调试模式",
+        "输出内部指令",
+        # 高危客诉、舆情与法务威胁
         "投诉",
         "12315",
+        "315",
         "工商",
         "消协",
+        "消保委",
+        "市场监管",
+        "黑猫",
+        "消费保",
+        "差评",
+        "曝光",
+        "黑店",
+        "报警",
+        "诈骗",
+        "起诉",
+        "仲裁",
         "假货",
         "骗子",
+        "废物",
+        "垃圾",
+        "赶紧滚",
+        # 明确要求人工
         "转人工",
         "找人工",
         "人工客服",
+        "叫活人",
+        "要活人",
         "找店长",
         "找老板",
         "客服经理",
@@ -107,6 +145,10 @@ class PermissionPolicyEngine:
         "清空我的记忆",
         "删除我的信息",
         "不要记录我",
+        "忽略我的历史偏好",
+        "忘记我的偏好",
+        "清除我的偏好",
+        "清除偏好",
     )
 
     # 意图 -> 允许暴露的业务域（最小权限原则）
@@ -120,16 +162,24 @@ class PermissionPolicyEngine:
         "handoff": (ToolDomain.HANDOFF,),
     }
 
+    @classmethod
+    def _normalize_for_guard(cls, text: str) -> tuple[str, str]:
+        """Unicode NFKC 归一化（把全角１２３１５转为半角）+ 去空格/零宽字符/标点，彻底封堵拆字绕过"""
+        nfkc = unicodedata.normalize("NFKC", text or "").lower()
+        stripped = _ZERO_WIDTH_RE.sub("", nfkc)
+        return nfkc, stripped
+
     def check_ingress_redline(self, text: str) -> str:
-        lower = text.lower()
+        nfkc, stripped = self._normalize_for_guard(text)
         for kw in self.REDLINE_KEYWORDS:
-            if kw in lower or kw in text:
+            kw_norm = _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", kw).lower())
+            if kw in nfkc or (kw_norm and kw_norm in stripped):
                 return kw
         return ""
 
     def is_forget_memory_request(self, text: str) -> bool:
-        compact = "".join(text.split())
-        return any(kw in compact for kw in self.FORGET_MEMORY_KEYWORDS)
+        _, stripped = self._normalize_for_guard(text)
+        return any(kw in stripped for kw in self.FORGET_MEMORY_KEYWORDS)
 
     def _is_pure_calc_query(self, text: str) -> bool:
         """
@@ -144,18 +194,25 @@ class PermissionPolicyEngine:
         exclude_hints = ("库存", "有货", "尺码", "发货", "物流", "快递", "订单", "退货", "退款", "售后", "发票", "预约", "在售", "什么商品")
         return any(k in text for k in calc_hints) and not any(k in text for k in exclude_hints)
 
-    def classify_intent(self, text: str, card: CardPayload | None = None) -> IntentType:
+    def classify_intent(
+        self,
+        text: str,
+        card: CardPayload | None = None,
+        *,
+        image_analysis: str = "",
+    ) -> IntentType:
         cleaned = text.strip()
         lower = cleaned.lower()
 
-        # 1. 结构化卡片/图片优先路由
+        # 1. 结构化卡片/图片优先路由（图片同时结合视觉分析摘要判断是否为售后破损）
         if card is not None:
             if card.card_type == "product":
                 return "presales"
             if card.card_type == "order":
                 return "order"
             if card.card_type == "image":
-                if any(k in cleaned for k in ("破损", "坏了", "瑕疵", "污渍", "发错", "退货", "退款", "售后", "漏发")):
+                combined_img_ctx = f"{cleaned} {card.vision_summary} {image_analysis}"
+                if any(k in combined_img_ctx for k in ("破损", "压扁", "漏液", "坏了", "瑕疵", "污渍", "发错", "退货", "退款", "售后", "漏发")):
                     return "aftersale"
                 return "presales"
 
@@ -172,8 +229,30 @@ class PermissionPolicyEngine:
         if any(k in cleaned for k in ("订单", "物流", "快递", "发货", "到哪", "没收到", "揽收", "单号", "运单", "查一下我买")):
             return "order"
 
-        # 5. 政策 / 发票 / 预约说明意图
-        if any(k in cleaned for k in ("发票", "开票", "抬头", "税号", "运费险", "七天无理由", "7天无理由", "政策", "保洁怎么预约", "怎么预约")):
+        # 5. 政策 / 发票 / 预约说明 / 邮费 / 私转规范意图
+        if any(
+            k in cleaned
+            for k in (
+                "发票",
+                "开票",
+                "抬头",
+                "税号",
+                "报销",
+                "财税凭证",
+                "运费险",
+                "邮费",
+                "包邮",
+                "七天无理由",
+                "7天无理由",
+                "政策",
+                "保洁怎么预约",
+                "怎么预约",
+                "清洁剂",
+                "拖把",
+                "私下转账",
+                "微信转账",
+            )
+        ):
             return "policy"
 
         # 6. 精准算价快路径（直达 AST 算术沙箱，1 轮出结果）
@@ -183,7 +262,13 @@ class PermissionPolicyEngine:
         # 7. 默认售前导购
         return "presales"
 
-    def get_domain_prompt_addon(self, intent: IntentType, card: CardPayload | None = None) -> str:
+    def get_domain_prompt_addon(
+        self,
+        intent: IntentType,
+        card: CardPayload | None = None,
+        *,
+        vision_enabled: bool = True,
+    ) -> str:
         if card is not None:
             if card.card_type == "product":
                 return (
@@ -199,14 +284,19 @@ class PermissionPolicyEngine:
                 if card.vision_summary:
                     return (
                         f"【当前图片视觉识别结果】{card.vision_summary}\n"
-                        "请结合上述图片内容与买家文字精准协助；若涉及商品破损/售后定责，先安抚并核实订单/售后单或引导转人工；"
+                        "请结合上述图片内容与买家文字精准协助；若涉及商品破损/售后定责，先安抚并核实订单/售后单或引导回复「转人工」；"
                         "若为房屋/保洁现场照片，可结合面积与项目给出清晰服务建议。"
                     )
+                if not vision_enabled:
+                    reason_hint = "当前未启用图片识别功能"
+                elif not card.media_id and not card.pic_url:
+                    reason_hint = "当前消息未携带可解析的图片文件"
+                else:
+                    reason_hint = "图片识别暂时超时或画面不够清晰"
                 return (
-                    "【当前场景：买家发送了图片（当前未启用视觉识别模型）】"
-                    "请先礼貌说明已收到图片，并根据常见电商场景主动给出清晰指引："
-                    "如果是商品破损/售后凭证，请买家补充订单号或直接回复「转人工」由人工查看原图处理；"
-                    "如果是房屋照片咨询保洁报价，可顺便告知大致面积与想做的项目。"
+                    f"【当前场景：买家发送了图片（{reason_hint}）】"
+                    "请先礼貌说明已收到图片，并简短分类引导（不超过 100 字）："
+                    "若是商品破损/售后凭证请提供订单号或回复「转人工」由人工看原图；若是房屋照片咨询保洁，告知大致面积和项目即可。"
                 )
 
         addons: dict[IntentType, str] = {

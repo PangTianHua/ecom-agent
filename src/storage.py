@@ -1,9 +1,12 @@
 import json
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
+
+from src.agent.sandbox import redact_pii_obj
 
 STATE_AI_ACTIVE = "AI_ACTIVE"
 STATE_WAITING_APPROVAL = "WAITING_APPROVAL"
@@ -30,6 +33,7 @@ class Storage:
     def _conn(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
         try:
             yield conn
             conn.commit()
@@ -38,6 +42,8 @@ class Storage:
 
     def _init_schema(self) -> None:
         with self._conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -65,6 +71,7 @@ class Storage:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_messages_buyer ON messages(buyer_id, id);
+                CREATE INDEX IF NOT EXISTS idx_messages_msgid ON messages(msg_id);
 
                 CREATE TABLE IF NOT EXISTS approvals (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -193,16 +200,24 @@ class Storage:
             row = conn.execute("SELECT * FROM sessions WHERE buyer_id = ?", (buyer_id,)).fetchone()
         return dict(row)
 
+    def has_msg_id(self, msg_id: str) -> bool:
+        if not msg_id:
+            return False
+        with self._conn() as conn:
+            row = conn.execute("SELECT 1 FROM messages WHERE msg_id = ? LIMIT 1", (msg_id,)).fetchone()
+        return row is not None
+
     def reset_session(self, buyer_id: str) -> dict[str, Any]:
         """
         归档式清空：
-        1. 先把该买家的完整历史消息与审批单原样保存至 data/archives/*.json（供后续 Badcase 分析/Eval 使用）；
+        1. 先读取完整历史消息与审批单（写事务外原子写盘至 data/archives/*.json，带毫秒与随机后缀防撞名）；
         2. 清空当前活跃上下文并将状态重置为 AI_ACTIVE；
         3. 递增 thread_epoch，令 LangGraph Checkpointer 立刻开启全新干净线程记忆。
         """
         session = self.ensure_session(buyer_id)
         ts = now_iso()
         archive_path_str = ""
+        archive_payload: dict[str, Any] | None = None
 
         with self._conn() as conn:
             msg_rows = conn.execute(
@@ -213,12 +228,6 @@ class Storage:
             ).fetchall()
 
             if msg_rows or app_rows:
-                archive_dir = self.db_path.parent / "archives"
-                archive_dir.mkdir(parents=True, exist_ok=True)
-                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                safe_bid = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in buyer_id)
-                archive_file = archive_dir / f"{stamp}_{safe_bid}.json"
-
                 messages_dump = []
                 for r in msg_rows:
                     item = dict(r)
@@ -240,14 +249,6 @@ class Storage:
                     "messages": messages_dump,
                     "approvals": approvals_dump,
                 }
-                archive_file.write_text(
-                    json.dumps(archive_payload, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-                try:
-                    archive_path_str = str(archive_file.relative_to(self.db_path.parent.parent))
-                except ValueError:
-                    archive_path_str = str(archive_file)
 
             deleted_msgs = conn.execute("DELETE FROM messages WHERE buyer_id = ?", (buyer_id,)).rowcount
             deleted_apps = conn.execute("DELETE FROM approvals WHERE buyer_id = ?", (buyer_id,)).rowcount
@@ -261,6 +262,22 @@ class Storage:
                 (STATE_AI_ACTIVE, ts, buyer_id),
             )
             row = conn.execute("SELECT * FROM sessions WHERE buyer_id = ?", (buyer_id,)).fetchone()
+
+        # 在 SQLite 写事务外落盘归档文件，避免长事务持锁，并加随机后缀防 1 秒内并发覆盖
+        if archive_payload is not None:
+            archive_dir = self.db_path.parent / "archives"
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            safe_bid = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in buyer_id)[:48]
+            archive_file = archive_dir / f"{stamp}_{uuid.uuid4().hex[:6]}_{safe_bid}.json"
+            tmp_file = archive_file.with_suffix(".tmp")
+            tmp_file.write_text(json.dumps(archive_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_file.replace(archive_file)
+            try:
+                archive_path_str = str(archive_file.relative_to(self.db_path.parent.parent))
+            except ValueError:
+                archive_path_str = str(archive_file)
+
         return {
             "session": dict(row) if row else session,
             "deleted_messages": deleted_msgs,
@@ -428,6 +445,29 @@ class Storage:
             out.append(item)
         return out
 
+    def claim_approval_for_processing(self, approval_id: int) -> dict[str, Any] | None:
+        """原子抢占待审批工单（PENDING -> PROCESSING），彻底杜绝双击或并发请求引发二次退款竞态"""
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE approvals SET status = 'PROCESSING' WHERE id = ? AND status = 'PENDING'",
+                (approval_id,),
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["payload"] = json.loads(item.pop("payload_json"))
+        return item
+
+    def revert_approval_to_pending(self, approval_id: int, note: str = "") -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE approvals SET status = 'PENDING', decision_note = ? WHERE id = ? AND status = 'PROCESSING'",
+                (note, approval_id),
+            )
+
     def decide_approval(self, approval_id: int, status: str, note: str = "") -> dict[str, Any] | None:
         ts = now_iso()
         with self._conn() as conn:
@@ -484,10 +524,11 @@ class Storage:
         return dict(row)
 
     def add_event(self, kind: str, source: str, detail: Any) -> None:
+        safe_detail, _ = redact_pii_obj(detail)
         with self._conn() as conn:
             conn.execute(
                 "INSERT INTO events (kind, source, detail_json, created_at) VALUES (?, ?, ?, ?)",
-                (kind, source, json.dumps(detail, ensure_ascii=False), now_iso()),
+                (kind, source, json.dumps(safe_detail, ensure_ascii=False), now_iso()),
             )
             conn.execute(
                 "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 200)"

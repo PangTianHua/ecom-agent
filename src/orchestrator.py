@@ -110,6 +110,12 @@ class SessionOrchestrator:
 
         if msg_id in self._seen_msg_ids:
             return True
+        # 服务重启后回查 SQLite 持久化 msg_id，防止微信超时重试触发重复回复
+        if self.storage.has_msg_id(msg_id):
+            self._seen_msg_ids[msg_id] = now
+            return True
+        if len(self._seen_msg_ids) > 10000:
+            self._seen_msg_ids.clear()
         self._seen_msg_ids[msg_id] = now
         return False
 
@@ -153,6 +159,14 @@ class SessionOrchestrator:
                 return {"status": "ai_resumed_by_buyer", "state": STATE_AI_ACTIVE}
 
             self.storage.bump_unread(buyer_id, 1)
+            # 人工接管期间买家的补充发言同步写入 Checkpoint，切回 AI 后无单边上下文盲区
+            try:
+                await self.agent.inject_buyer_message(
+                    thread_id=self.storage.get_thread_id(buyer_id),
+                    text=text,
+                )
+            except Exception:
+                pass
             self.storage.add_event(
                 "handoff_message_routed",
                 buyer_id,
@@ -233,6 +247,10 @@ class SessionOrchestrator:
                 await self._process_merged_turn(buyer_id, texts, channel=channel, card=card)
         except asyncio.CancelledError:
             return
+        finally:
+            cur = self._debounce_tasks.get(buyer_id)
+            if cur is asyncio.current_task():
+                self._debounce_tasks.pop(buyer_id, None)
 
     async def _process_merged_turn(
         self,
@@ -245,13 +263,24 @@ class SessionOrchestrator:
         async with self._get_lock(buyer_id):
             session = self.storage.ensure_session(buyer_id, channel=channel)
             if session["state"] != STATE_AI_ACTIVE:
+                self.storage.bump_unread(buyer_id, 1)
                 return
 
+            start_epoch = int(session.get("thread_epoch") or 1)
             thread_id = self.storage.get_thread_id(buyer_id)
             ctx = self._build_ctx(session, channel=channel, card=card)
             t0 = time.perf_counter()
             result = await self.agent.invoke_turn(ctx=ctx, user_text=merged_text, thread_id=thread_id)
             latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+            # 推理结束后二次核对会话状态与线程版本，若期间已被人工接管或重置则静默放弃发回复
+            latest_session = self.storage.get_session(buyer_id)
+            if (
+                not latest_session
+                or latest_session["state"] != STATE_AI_ACTIVE
+                or int(latest_session.get("thread_epoch") or 1) != start_epoch
+            ):
+                return
 
             # 记录日级 Token 消耗（支撑预算熔断与工作台统计）
             if result.usage and result.usage.get("total_tokens", 0) > 0:
@@ -370,34 +399,34 @@ class SessionOrchestrator:
 
     async def staff_reply(self, buyer_id: str, text: str, auto_pause_ai: bool = True) -> dict[str, Any]:
         """
-        人工客服在自研工作台直接给买家发消息：
+        人工客服在自研工作台直接给买家发消息（受单买家锁保护）：
         1. 默认开启 auto_pause_ai=True，自动暂停 AI 接管并取消挂起防抖，杜绝人机抢话；
-        2. 同步将人工发言注入 LangGraph Checkpoint，确保交回 AI 后无缝衔接人工承诺。
+        2. 若不存在挂起中的 HITL interrupt，则同步写入 LangGraph Checkpoint（挂起期跳过，防止破坏断点配对）。
         """
-        session = self.storage.ensure_session(buyer_id)
-        self._cancel_pending_debounce(buyer_id)
-        if auto_pause_ai and session["state"] == STATE_AI_ACTIVE:
-            self.storage.set_session_state(buyer_id, STATE_HUMAN_HANDOFF, "人工客服主动回复，已自动暂停 AI")
-            self.storage.add_event(
-                "state_changed",
-                buyer_id,
-                {"state": STATE_HUMAN_HANDOFF, "reason": "人工客服主动回复，已自动暂停 AI"},
+        async with self._get_lock(buyer_id):
+            session = self.storage.ensure_session(buyer_id)
+            self._cancel_pending_debounce(buyer_id)
+            if auto_pause_ai and session["state"] == STATE_AI_ACTIVE:
+                self.storage.set_session_state(buyer_id, STATE_HUMAN_HANDOFF, "人工客服主动回复，已自动暂停 AI")
+                self.storage.add_event(
+                    "state_changed",
+                    buyer_id,
+                    {"state": STATE_HUMAN_HANDOFF, "reason": "人工客服主动回复，已自动暂停 AI"},
+                )
+            self.storage.clear_unread(buyer_id)
+
+            try:
+                thread_id = self.storage.get_thread_id(buyer_id)
+                await self.agent.inject_human_message(thread_id=thread_id, text=text)
+            except Exception:
+                pass
+
+            return await self._deliver_reply(
+                buyer_id=buyer_id,
+                role="human_staff",
+                text=text,
+                channel=session["channel"],
             )
-        self.storage.clear_unread(buyer_id)
-
-        # 同步注入 LangGraph 线程记忆
-        try:
-            thread_id = self.storage.get_thread_id(buyer_id)
-            await self.agent.inject_human_message(thread_id=thread_id, text=text)
-        except Exception:
-            pass
-
-        return await self._deliver_reply(
-            buyer_id=buyer_id,
-            role="human_staff",
-            text=text,
-            channel=session["channel"],
-        )
 
     async def staff_set_state(
         self,
@@ -406,39 +435,56 @@ class SessionOrchestrator:
         reason: str = "",
         notify_buyer: bool = True,
     ) -> dict[str, Any]:
-        """人工手动接管或一键恢复 AI 托管（恢复 AI 时默认通知买家）"""
-        prev = self.storage.ensure_session(buyer_id)
-        prev_state = prev["state"]
-        if state == STATE_HUMAN_HANDOFF:
-            self._cancel_pending_debounce(buyer_id)
-        updated = self.storage.set_session_state(buyer_id, state, reason)
-        if state == STATE_AI_ACTIVE:
-            self.storage.clear_unread(buyer_id)
-        self.storage.add_event("state_changed", buyer_id, {"state": state, "reason": reason, "prev_state": prev_state})
+        """人工手动接管或一键恢复 AI 托管（受单买家锁保护；若从 WAITING_APPROVAL 切出则先安全释放挂起断点）"""
+        async with self._get_lock(buyer_id):
+            prev = self.storage.ensure_session(buyer_id)
+            prev_state = prev["state"]
+            if state == STATE_HUMAN_HANDOFF:
+                self._cancel_pending_debounce(buyer_id)
 
-        if prev_state != STATE_AI_ACTIVE and state == STATE_AI_ACTIVE:
-            try:
-                await self.agent.inject_ai_resumed_marker(
-                    thread_id=self.storage.get_thread_id(buyer_id), source="staff"
-                )
-            except Exception:
-                pass
-            if notify_buyer:
-                notice = "人工客服已结束本次接待，已为您重新切换回智能客服小助手，随时可以继续咨询哦。"
-                await self._deliver_reply(
-                    buyer_id=buyer_id,
-                    role="ai",
-                    text=notice,
-                    channel=prev["channel"],
-                    model="state_machine",
-                )
-        return updated
+            # 关键防线：从 WAITING_APPROVAL 切出时先通过 Command(resume=ESCALATE) 释放冻结断点，杜绝悬挂 tool_calls 致永久 400
+            if prev_state == STATE_WAITING_APPROVAL and state != STATE_WAITING_APPROVAL:
+                pending_apps = self.storage.list_approvals(status="PENDING", buyer_id=buyer_id)
+                for pa in pending_apps:
+                    t_id = pa.get("thread_id") or self.storage.get_thread_id(buyer_id)
+                    try:
+                        if await self.agent.has_pending_interrupt(thread_id=t_id):
+                            await self.agent.resume_interrupt(
+                                ctx=self._build_ctx(prev),
+                                thread_id=t_id,
+                                decision="ESCALATE",
+                                note=reason or "人工手动切换会话状态，自动关闭挂起审批",
+                            )
+                    except Exception:
+                        pass
+                    self.storage.decide_approval(pa["id"], "ESCALATED", reason or "人工手动切换会话状态")
+
+            updated = self.storage.set_session_state(buyer_id, state, reason)
+            if state == STATE_AI_ACTIVE:
+                self.storage.clear_unread(buyer_id)
+            self.storage.add_event("state_changed", buyer_id, {"state": state, "reason": reason, "prev_state": prev_state})
+
+            if prev_state != STATE_AI_ACTIVE and state == STATE_AI_ACTIVE:
+                try:
+                    await self.agent.inject_ai_resumed_marker(
+                        thread_id=self.storage.get_thread_id(buyer_id), source="staff"
+                    )
+                except Exception:
+                    pass
+                if notify_buyer:
+                    notice = "人工客服已结束本次接待，已为您重新切换回智能客服小助手，随时可以继续咨询哦。"
+                    await self._deliver_reply(
+                        buyer_id=buyer_id,
+                        role="ai",
+                        text=notice,
+                        channel=prev["channel"],
+                        model="state_machine",
+                    )
+            return updated
 
     def reset_session(self, buyer_id: str, *, clear_long_term: bool = False) -> dict[str, Any]:
         """
         归档保存后清空指定买家对话上下文与待审批单，并递增 thread_epoch 切换全新 LangGraph 短期线程。
-        clear_long_term=False：保留长期客观业务偏好（模拟老客复购）；
-        clear_long_term=True ：同步清空长期记忆（模拟全新陌生客户）。
         """
         self._cancel_pending_debounce(buyer_id)
         res = self.storage.reset_session(buyer_id)
@@ -461,109 +507,139 @@ class SessionOrchestrator:
 
     async def staff_decide_approval(self, approval_id: int, decision: str, note: str = "") -> dict[str, Any]:
         """
-        人工审批高危操作（基于 LangGraph 原生 Command(resume=...) 恢复执行）：
-        - APPROVE ：恢复断点 -> 经沙箱幂等调用 accept_aftersale -> 通知买家 -> 恢复 AI_ACTIVE
-        - REJECT  ：恢复断点 -> 经沙箱幂等调用 reject_aftersale -> 通知买家 -> 恢复 AI_ACTIVE
-        - ESCALATE：撤销自动审批 -> 释放断点 -> 转入 HUMAN_HANDOFF 由人工直接与买家沟通
+        人工审批高危操作（原子抢占 PROCESSING + 单买家锁 + LangGraph 原生 Command(resume=...) 恢复执行）：
+        - 彻底防止并发双击导致二次退款；
+        - 若微信写接口失败则拒绝向买家谎报“审核通过”，自动转人工或回退待审。
         """
-        approval = self.storage.get_approval(approval_id)
-        if not approval:
+        pre_check = self.storage.get_approval(approval_id)
+        if not pre_check:
             raise ValueError(f"审批单 #{approval_id} 不存在")
-        if approval["status"] != "PENDING":
-            raise ValueError(f"审批单 #{approval_id} 已被处理（当前状态：{approval['status']}）")
+        if pre_check["status"] != "PENDING":
+            raise ValueError(f"审批单 #{approval_id} 已被处理（当前状态：{pre_check['status']}）")
 
         decision_upper = decision.upper()
         if decision_upper not in ("APPROVE", "REJECT", "ESCALATE"):
             raise ValueError("decision 仅支持 APPROVE / REJECT / ESCALATE")
 
-        buyer_id = approval["buyer_id"]
-        session = self.storage.ensure_session(buyer_id)
-        payload = approval["payload"]
-        as_id = str(payload.get("aftersale_order_id", ""))
-        thread_id = approval.get("thread_id") or self.storage.get_thread_id(buyer_id)
-        ctx = self._build_ctx(session)
+        buyer_id = pre_check["buyer_id"]
+        async with self._get_lock(buyer_id):
+            # 原子状态抢占：仅 1 个并发请求能从 PENDING 抢到 PROCESSING
+            approval = self.storage.claim_approval_for_processing(approval_id)
+            if not approval:
+                raise ValueError(f"审批单 #{approval_id} 正在处理或已被处理，请勿重复提交")
 
-        resumed_result = None
-        if await self.agent.has_pending_interrupt(thread_id=thread_id):
-            t0 = time.perf_counter()
-            resumed_result = await self.agent.resume_interrupt(
-                ctx=ctx,
-                thread_id=thread_id,
-                decision=decision_upper,
-                note=note,
-            )
-            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-        else:
-            latency_ms = 0.0
+            session = self.storage.ensure_session(buyer_id)
+            payload = approval["payload"]
+            as_id = str(payload.get("aftersale_order_id", ""))
+            thread_id = approval.get("thread_id") or self.storage.get_thread_id(buyer_id)
+            ctx = self._build_ctx(session)
 
-        if decision_upper == "ESCALATE":
-            esc_reason = note or "人工撤销自动审批，转为人工直接沟通"
-            updated = self.storage.decide_approval(approval_id, "ESCALATED", esc_reason)
-            self.storage.set_session_state(buyer_id, STATE_HUMAN_HANDOFF, esc_reason)
+            resumed_result = None
+            try:
+                if await self.agent.has_pending_interrupt(thread_id=thread_id):
+                    t0 = time.perf_counter()
+                    resumed_result = await self.agent.resume_interrupt(
+                        ctx=ctx,
+                        thread_id=thread_id,
+                        decision=decision_upper,
+                        note=note,
+                    )
+                    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+                else:
+                    latency_ms = 0.0
+            except Exception as exc:
+                self.storage.revert_approval_to_pending(approval_id, f"审批恢复异常: {exc}")
+                raise ValueError(f"审批恢复失败：{exc}") from exc
+
+            # 若 APPROVE/REJECT 在图内调用微信写接口失败，严禁标为 APPROVED 或向买家发假成功通知
+            if resumed_result is not None and decision_upper in ("APPROVE", "REJECT") and resumed_result.handoff_reason:
+                fail_reason = resumed_result.handoff_reason
+                updated = self.storage.decide_approval(approval_id, "FAILED", fail_reason)
+                self.storage.set_session_state(buyer_id, STATE_HUMAN_HANDOFF, fail_reason)
+                self.storage.add_event(
+                    "approval_exec_failed",
+                    buyer_id,
+                    {"approval_id": approval_id, "decision": decision_upper, "reason": fail_reason},
+                )
+                return updated or {}
+
+            if decision_upper == "ESCALATE":
+                esc_reason = note or "人工撤销自动审批，转为人工直接沟通"
+                updated = self.storage.decide_approval(approval_id, "ESCALATED", esc_reason)
+                self.storage.set_session_state(buyer_id, STATE_HUMAN_HANDOFF, esc_reason)
+                self.storage.clear_unread(buyer_id)
+                reply_text = (
+                    resumed_result.reply
+                    if (resumed_result and resumed_result.reply)
+                    else "人工客服已接管您的售后申请，正在为您人工核实并直接沟通，请稍候。"
+                )
+                await self._deliver_reply(
+                    buyer_id=buyer_id,
+                    role="human_staff",
+                    text=reply_text,
+                    channel=session["channel"],
+                    tool_calls=resumed_result.tool_calls if resumed_result else [],
+                    graph_trace=resumed_result.graph_trace if resumed_result else ["hitl_escalated"],
+                    latency_ms=latency_ms,
+                    model="langgraph_hitl",
+                )
+                self.storage.add_event(
+                    "approval_decided",
+                    buyer_id,
+                    {"approval_id": approval_id, "decision": "ESCALATE", "reason": esc_reason},
+                )
+                return updated or {}
+
+            # APPROVE / REJECT 成功闭环
+            if resumed_result is not None:
+                reply_text = resumed_result.reply
+                tool_calls = resumed_result.tool_calls
+                graph_trace = resumed_result.graph_trace
+                status_label = "APPROVED" if decision_upper == "APPROVE" else "REJECTED"
+                default_note = "人工审核通过（LangGraph Command Resume）" if decision_upper == "APPROVE" else "不符合当前退款条件"
+                updated = self.storage.decide_approval(approval_id, status_label, note or default_note)
+            else:
+                try:
+                    if decision_upper == "APPROVE":
+                        api_res = await self.adapter.accept_aftersale(as_id)
+                        updated = self.storage.decide_approval(approval_id, "APPROVED", note or "人工审核通过")
+                        reply_text = (
+                            f"好消息！您的售后退款申请（{as_id}，金额 ¥{payload.get('amount', 0):.2f}）已审核通过，"
+                            "款项将原路退回，请注意查收。"
+                        )
+                        tool_calls = [{"tool": "accept_aftersale", "args": {"aftersale_order_id": as_id}, "result": api_res}]
+                    else:
+                        reject_reason = note or "不符合当前退款条件，建议联系人工客服沟通"
+                        api_res = await self.adapter.reject_aftersale(as_id, reject_reason)
+                        updated = self.storage.decide_approval(approval_id, "REJECTED", reject_reason)
+                        reply_text = f"抱歉，您的售后申请（{as_id}）暂未通过审核，原因：{reject_reason}。如有疑问可随时回复我转人工沟通。"
+                        tool_calls = [
+                            {
+                                "tool": "reject_aftersale",
+                                "args": {"aftersale_order_id": as_id, "reason": reject_reason},
+                                "result": api_res,
+                            }
+                        ]
+                except Exception as exc:
+                    self.storage.revert_approval_to_pending(approval_id, f"接口调用失败: {exc}")
+                    raise ValueError(f"调用平台售后接口失败：{exc}") from exc
+                graph_trace = ["approval_legacy_fallback"]
+
+            self.storage.set_session_state(buyer_id, STATE_AI_ACTIVE, "")
             self.storage.clear_unread(buyer_id)
-            reply_text = (
-                resumed_result.reply
-                if (resumed_result and resumed_result.reply)
-                else "人工客服已接管您的售后申请，正在为您人工核实并直接沟通，请稍候。"
-            )
             await self._deliver_reply(
                 buyer_id=buyer_id,
                 role="human_staff",
                 text=reply_text,
                 channel=session["channel"],
-                tool_calls=resumed_result.tool_calls if resumed_result else [],
-                graph_trace=resumed_result.graph_trace if resumed_result else ["hitl_escalated"],
+                tool_calls=tool_calls,
+                graph_trace=graph_trace,
                 latency_ms=latency_ms,
                 model="langgraph_hitl",
             )
             self.storage.add_event(
                 "approval_decided",
                 buyer_id,
-                {"approval_id": approval_id, "decision": "ESCALATE", "reason": esc_reason},
+                {"approval_id": approval_id, "decision": decision_upper, "thread_id": thread_id},
             )
             return updated or {}
-
-        # APPROVE / REJECT
-        if resumed_result is not None:
-            reply_text = resumed_result.reply
-            tool_calls = resumed_result.tool_calls
-            graph_trace = resumed_result.graph_trace
-            status_label = "APPROVED" if decision_upper == "APPROVE" else "REJECTED"
-            default_note = "人工审核通过（LangGraph Command Resume）" if decision_upper == "APPROVE" else "不符合当前退款条件"
-            updated = self.storage.decide_approval(approval_id, status_label, note or default_note)
-        else:
-            # 兜底兼容历史无 Checkpoint 断点工单
-            if decision_upper == "APPROVE":
-                api_res = await self.adapter.accept_aftersale(as_id)
-                updated = self.storage.decide_approval(approval_id, "APPROVED", note or "人工审核通过")
-                reply_text = (
-                    f"好消息！您的售后退款申请（{as_id}，金额 ¥{payload.get('amount', 0):.2f}）已审核通过，"
-                    "款项将原路退回，请注意查收。"
-                )
-                tool_calls = [{"tool": "accept_aftersale", "args": {"aftersale_order_id": as_id}, "result": api_res}]
-            else:
-                reject_reason = note or "不符合当前退款条件，建议联系人工客服沟通"
-                api_res = await self.adapter.reject_aftersale(as_id, reject_reason)
-                updated = self.storage.decide_approval(approval_id, "REJECTED", reject_reason)
-                reply_text = f"抱歉，您的售后申请（{as_id}）暂未通过审核，原因：{reject_reason}。如有疑问可随时回复我转人工沟通。"
-                tool_calls = [{"tool": "reject_aftersale", "args": {"aftersale_order_id": as_id, "reason": reject_reason}, "result": api_res}]
-            graph_trace = ["approval_legacy_fallback"]
-
-        self.storage.set_session_state(buyer_id, STATE_AI_ACTIVE, "")
-        self.storage.clear_unread(buyer_id)
-        await self._deliver_reply(
-            buyer_id=buyer_id,
-            role="human_staff",
-            text=reply_text,
-            channel=session["channel"],
-            tool_calls=tool_calls,
-            graph_trace=graph_trace,
-            latency_ms=latency_ms,
-            model="langgraph_hitl",
-        )
-        self.storage.add_event(
-            "approval_decided",
-            buyer_id,
-            {"approval_id": approval_id, "decision": decision_upper, "thread_id": thread_id},
-        )
-        return updated or {}

@@ -66,3 +66,25 @@ uv run python eval/export_archives.py
 | 8 | 纯微信表情触发商品查询；“找店长”转人工慢 | 未做意图最小工具裁剪，红线词不全 | `chitchat` 绑定 0 工具；红线词表补齐“找店长/找老板/客服经理” 0-Token 拦截 |
 | 9 | 微信聊天出现 `**星号**` 且把在售说成“在下架” | 未清洗 Markdown、未显式标注 `sale_status` | `strip_thinking_tags()` 清理 Markdown + 商品数据显式标注 `sale_status: "在售"` |
 | 10 | 审批等待期买家发投诉被机械回复“正在审核” | `WAITING_APPROVAL` 分支未检查红线升级 | 审批等待期命中红线立即 `Command(resume=ESCALATE)` 释放断点并优先转人工 |
+| 11 | 500 平别墅定制报价被模型自行触发转人工，或口头说“已转人工”但后台未接管 | 缺少“仅报参考价+勘察规则、不擅自转人工”约束与“空口谎称转人工”后置护栏 | System Prompt 明确大面积定制保洁留在 `AI_ACTIVE`；`validate_output_compliance` 自动改写无依据“已转人工”话术并回写 Checkpoint |
+| 12 | 公网穿透（`cpolar`）将管理台、审批与排错接口无鉴权暴露至公网 | FastAPI 路由未区分本机直连与公网隧道来源 | 新增 `require_admin_access` 依赖：本机免鉴权，隧道来源默认 `403`，配置 `ADMIN_ACCESS_TOKEN` 后恒定时间验签 |
+| 13 | 安全模式下 Webhook 允许无 `msg_signature` 或明文绕过验签 | `if msg_signature and not verify...` 放行空签名，未拒绝安全模式明文 | 强制校验请求体 `<=1MB`、安全模式拒绝明文、密文强制校验非空 `msg_signature` 并使用 `hmac.compare_digest` |
+| 14 | 审批按钮并发双击可能触发两次真实退款，且 `WAITING_APPROVAL` 期间人工发消息破坏挂起断点 | 审批前未做数据库原子抢占锁；`inject_human_message` 未跳过冻结的 interrupt 线程 | 新增 `PENDING -> PROCESSING` 原子抢占锁（`claim_approval_for_processing`）；写入 Checkpoint 前检测 `has_pending_interrupt`；状态切离时自动释放断点 |
+| 15 | 微信 `get_order` / `list_aftersales` 与 `MockShopAdapter` 存在 IDOR 越权隐患 | 空 `openid` 放行（Fail-Open）与 `buyer_` 前缀通配匹配 | 微信端改为 Fail-Closed（缺失 `openid` 拒绝返回）；Mock 端严格按 `buyer_id` 精确隔离，仅 `buyer_demo_*` 可见示例数据 |
+| 16 | 小额退款传空 `aftersale_order_id=""` 连调绕过幂等锁；已退款单据可被重复审批 | 幂等锁基于入参而非解析后的真实 `as_id`，缺少业务终态校验 | 解析真实 `as_id` 后先校验已处理终态再加内部幂等锁；`fallback.py` 同步增加已处理终态校验与半轮 429 已退款结果保留 |
+| 17 | 单轮多次工具调用（>10 条消息）触发 `trim_messages_safely` 整轮清空历史记忆 | 朴素按尾部切片截断后丢弃了配对的 `HumanMessage` | 重写为按完整用户回合裁剪：优先压缩较早回合中间 `ToolMessage`，保留核心 `(Human, AI)` 问答对且零孤立 `ToolMessage` |
+| 18 | 空格/全角混淆红线（`改 价`/`１２３１５`）与高频差评投诉词（`黑猫`/`差评`/`报警`）绕过 0-Token 入口护栏 | 原正则仅做原文子串匹配，词表覆盖不足 | 入口红线新增 NFKC 归一化 + 零宽/空白/标点去噪，扩充中英文红线与越狱词表 |
+| 19 | 前端工作台 `encodeURIComponent` 未转义单引号存在 Stored XSS，且 2 秒轮询全量重绘清空文本选中 | 内联 `onclick` 拼接字符串 + 无脏检查直接覆盖 `innerHTML` | 升级 `escapeHtml` 并改用 `data-*` 属性绑定；引入指纹比对跳过无变化 DOM 重绘、递归 `setTimeout` 防堆积、修复中文输入法回车误发 |
+| 20 | `SafeMathSandbox` 缺参/多参调用（`round()`/`min(1)`）抛未捕获 `TypeError`；`notifier.py` AppleScript 存在引号注入 | 未校验内建函数参数个数；字符串拼接 `osascript -e` | 补齐全部函数 arity 与 `round` 小数位边界校验；改用 `osascript -e "on run argv"` 安全传参 |
+| 21 | 带连字符手机号（`138-1234-5678`）与详细门牌地址漏脱敏，且 Debug 接口原始 JSON 未脱敏 | 原正则仅匹配连续 11 位数字，`/api/debug/message/{id}` 仅脱敏 `copy_text` | 升级 `redact_pii_text` / `redact_pii_obj` 覆盖分隔符手机号、银行卡、街道门牌号，并全量应用于 Debug JSON 与事件日志 |
+| 22 | `LocalKnowledgeRAG.search` 同步网络请求阻塞 Uvicorn 事件循环；429 限流缺退避重试 | 同步 `httpx.Client` 在异步工具中直接运行；`invoke_llm_with_retry` 未捕获 `RateLimitError` | 新增 `rag.asearch()`（`asyncio.to_thread`）+ 线程锁 + SQLite WAL；LLM/Vision 接入 `429`/超时指数退避重试；只读工具并发 `asyncio.gather` |
+
+---
+
+## 5. v0.4.0 四路子智能体深度压测与全量加固（2026-12）
+
+本轮使用 **4 个并行专项子智能体**（售前多轮真人压测 / 订单售后与 HITL 闭环压测 / 安全红队与对抗渗透 / 全仓库代码与架构审计）对系统开展了高强度深度测试，共实测 90+ 真实/对抗样本并完成全量 P0/P1 修复：
+
+- **自动化单元测试**：`18 / 18` 全部通过（含 8 项 `v0.4.0` 安全/并发/中断/沙箱/记忆回归测试，零 LangGraph 弃用警告）；
+- **50 题离线 Eval 套件**：`50 / 50 (100.0%)` 全通过，P50 = `3.03ms`，P95 = `4.68ms`；
+- **真实 MiniMax-M3 + Gemini Hybrid RRF RAG 回归**：覆盖 500 平别墅定制（零地点幻觉、零误转人工、零假转人工）、多轮面积与预约时间冲突覆盖、未付款订单（`status_code=10`）拒退、小额自动退款与大额 HITL 审批闭环、0-Token 投诉红线拦截。

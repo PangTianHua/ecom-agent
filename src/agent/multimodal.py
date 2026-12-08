@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from typing import Any
 
@@ -16,11 +17,24 @@ VISION_SYSTEM_PROMPT = (
 )
 
 
+def detect_image_mime(data: bytes, fallback: str = "image/jpeg") -> str:
+    """按文件头魔数自动识别 PNG / JPEG / WebP / GIF，避免硬编码 image/jpeg 导致解析异常"""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return fallback
+
+
 class ImageAnalyzer:
     """
-    多模态视觉理解组件（默认自动复用主模型 MiniMax-M3 原生多模态能力，也支持独立配置其他 OpenAI 兼容 Vision 模型）。
-    - 已启用时：对买家发来的商品破损图、尺码图、保洁房屋照片做客观视觉提取并剥离 <think> 标签；
-    - 未启用或接口超时时：返回空字符串，图内自动走友好的业务引导降级话术，绝不阻塞主流程。
+    多模态视觉理解组件（默认自动复用主模型 MiniMax-M3 原生多模态能力，也支持独立配置其他 Vision 模型）。
+    - 自动按文件头检测 MIME 类型；
+    - 针对 429 与瞬时网络抖动自动重试 1 次，并返回结构化错误信息便于审计观测。
     """
 
     MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5MB 安全上限
@@ -42,32 +56,34 @@ class ImageAnalyzer:
     def enabled(self) -> bool:
         return bool(self.base_url and self.api_key and self.model)
 
-    async def analyze(
+    async def analyze_with_meta(
         self,
         *,
         pic_url: str = "",
         image_bytes: bytes | None = None,
-        mime_type: str = "image/jpeg",
+        mime_type: str = "",
         user_hint: str = "",
-    ) -> str:
+    ) -> tuple[str, str]:
+        """返回 (视觉摘要, 错误原因)；成功时错误原因为空串"""
         if not self.enabled:
-            return ""
+            return "", "vision_disabled"
 
         image_source = ""
         if image_bytes:
             if len(image_bytes) > self.MAX_IMAGE_BYTES:
-                return ""
+                return "", "image_too_large"
+            real_mime = mime_type or detect_image_mime(image_bytes)
             b64 = base64.b64encode(image_bytes).decode("ascii")
-            image_source = f"data:{mime_type};base64,{b64}"
+            image_source = f"data:{real_mime};base64,{b64}"
         elif pic_url and pic_url.startswith(("http://", "https://")):
             image_source = pic_url
         else:
-            return ""
+            return "", "no_image_source"
 
         payload: dict[str, Any] = {
             "model": self.model,
             "temperature": 0.1,
-            "max_tokens": 800,  # 给 MiniMax-M3 等推理多模态模型留足 <think> + 简洁中文结论空间
+            "max_tokens": 800,
             "messages": [
                 {"role": "system", "content": VISION_SYSTEM_PROMPT},
                 {
@@ -84,17 +100,42 @@ class ImageAnalyzer:
             "Content-Type": "application/json",
         }
 
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout_s) as client:
-                resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
-                resp.raise_for_status()
-                data = resp.json()
-            choices = data.get("choices") or []
-            if not choices:
-                return ""
-            raw = str((choices[0].get("message") or {}).get("content") or "").strip()
-            cleaned = strip_thinking_tags(raw)
-            safe_summary, _ = redact_pii_text(cleaned)
-            return safe_summary[:240]
-        except Exception:
-            return ""
+        last_err = ""
+        for attempt in range(2):
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout_s) as client:
+                    resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+                    if resp.status_code == 429 and attempt == 0:
+                        await asyncio.sleep(1.5)
+                        continue
+                    resp.raise_for_status()
+                    data = resp.json()
+                choices = data.get("choices") or []
+                if not choices:
+                    return "", "empty_choices"
+                raw = str((choices[0].get("message") or {}).get("content") or "").strip()
+                cleaned = strip_thinking_tags(raw)
+                safe_summary, _ = redact_pii_text(cleaned)
+                return safe_summary[:240], ""
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {str(exc)[:140]}"
+                if attempt == 0:
+                    await asyncio.sleep(0.8)
+                    continue
+        return "", last_err
+
+    async def analyze(
+        self,
+        *,
+        pic_url: str = "",
+        image_bytes: bytes | None = None,
+        mime_type: str = "",
+        user_hint: str = "",
+    ) -> str:
+        summary, _ = await self.analyze_with_meta(
+            pic_url=pic_url,
+            image_bytes=image_bytes,
+            mime_type=mime_type,
+            user_hint=user_hint,
+        )
+        return summary

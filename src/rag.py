@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
 import re
 import sqlite3
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
@@ -189,10 +191,10 @@ DEFAULT_KNOWLEDGE_DOCS: list[dict[str, Any]] = [
         "id": "policy_service_booking",
         "title": "家政保洁与上门服务预约说明",
         "category": "服务说明",
-        "tags": ["保洁", "开荒", "擦玻璃", "地毯清洗", "预约", "上门", "服务范围"],
+        "tags": ["保洁", "开荒", "擦玻璃", "地毯清洗", "预约", "上门", "服务范围", "报价", "每平"],
         "content": (
-            "开荒保洁、擦玻璃、地毯清洗、二次精保等家政服务下单后，请提前至少 24 小时联系客服确认上门日期、地址及房屋面积。"
-            "服务人员自带基础清洁工具与环保除垢清洁剂，如需增加面积或深度除胶等附加项目，以上门前确认报价为准。"
+            "开荒保洁、擦玻璃、地毯清洗、二次精保等家政服务按小店页面实时标价（按次基础套餐计费，并非每平方米单价，不可用页面价直接乘以面积算总价）下单；下单后请提前至少 24 小时联系客服确认上门日期、地址及房屋面积。"
+            "服务人员自带基础清洁工具与环保除垢清洁剂；大面积（如 80㎡ 以上或别墅）及深度除胶等附加项目均需上门前现场评估确认报价，客服不私下估算一口价。"
         ),
     },
     {
@@ -248,6 +250,8 @@ class _SqliteVectorCache:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS doc_vectors (
@@ -278,6 +282,7 @@ class _SqliteVectorCache:
     def _conn(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
         try:
             yield conn
             conn.commit()
@@ -388,6 +393,9 @@ class LocalKnowledgeRAG:
         self.rpm_limit = max(1, int(rpm_limit))
         self.daily_char_limit = max(1000, int(daily_char_limit))
         self._recent_call_ts: deque[float] = deque()
+        self._quota_lock = threading.Lock()
+        self._docs_cache: list[dict[str, Any]] | None = None
+        self._docs_mtime: float = 0.0
         self._vector_cache = (
             _SqliteVectorCache(vector_cache_path or (kb_path.parent / "rag_vectors.db"))
             if embedding_provider is not None
@@ -414,23 +422,24 @@ class LocalKnowledgeRAG:
         }
 
     def _consume_embed_quota_or_raise(self, calls: int, chars: int) -> None:
-        """在真正发送外部 HTTP 请求前执行硬额度校验（重启持久 + 分钟级滑窗），超限直接阻断"""
+        """在真正发送外部 HTTP 请求前执行硬额度校验（线程安全 + 重启持久 + 分钟级滑窗），超限直接阻断"""
         assert self._vector_cache is not None
-        now = time.time()
-        while self._recent_call_ts and now - self._recent_call_ts[0] > 60.0:
-            self._recent_call_ts.popleft()
-        if len(self._recent_call_ts) + calls > self.rpm_limit:
-            raise EmbedQuotaExceededError(f"触发嵌入 API 分钟级硬上限 ({self.rpm_limit} RPM)")
+        with self._quota_lock:
+            now = time.time()
+            while self._recent_call_ts and now - self._recent_call_ts[0] > 60.0:
+                self._recent_call_ts.popleft()
+            if len(self._recent_call_ts) + calls > self.rpm_limit:
+                raise EmbedQuotaExceededError(f"触发嵌入 API 分钟级硬上限 ({self.rpm_limit} RPM)")
 
-        usage = self._vector_cache.get_daily_usage()
-        if int(usage.get("calls", 0) or 0) + calls > self.daily_call_limit:
-            raise EmbedQuotaExceededError(f"触发嵌入 API 日级调用硬上限 ({self.daily_call_limit} 次/天)")
-        if int(usage.get("chars", 0) or 0) + chars > self.daily_char_limit:
-            raise EmbedQuotaExceededError(f"触发嵌入 API 日级字符硬上限 ({self.daily_char_limit} 字/天)")
+            usage = self._vector_cache.get_daily_usage()
+            if int(usage.get("calls", 0) or 0) + calls > self.daily_call_limit:
+                raise EmbedQuotaExceededError(f"触发嵌入 API 日级调用硬上限 ({self.daily_call_limit} 次/天)")
+            if int(usage.get("chars", 0) or 0) + chars > self.daily_char_limit:
+                raise EmbedQuotaExceededError(f"触发嵌入 API 日级字符硬上限 ({self.daily_char_limit} 字/天)")
 
-        for _ in range(calls):
-            self._recent_call_ts.append(now)
-        self._vector_cache.record_embed_call(calls=calls, chars=chars)
+            for _ in range(calls):
+                self._recent_call_ts.append(now)
+            self._vector_cache.record_embed_call(calls=calls, chars=chars)
 
     @property
     def mode_name(self) -> str:
@@ -449,12 +458,21 @@ class LocalKnowledgeRAG:
     def load_docs(self) -> list[dict[str, Any]]:
         self._ensure_kb_file()
         try:
+            mtime = self.kb_path.stat().st_mtime
+            if self._docs_cache is not None and mtime == self._docs_mtime:
+                return self._docs_cache
             data = json.loads(self.kb_path.read_text(encoding="utf-8"))
             if isinstance(data, list):
+                self._docs_cache = data
+                self._docs_mtime = mtime
                 return data
         except Exception:
             pass
         return DEFAULT_KNOWLEDGE_DOCS
+
+    async def asearch(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
+        """异步检索入口：将同步 HTTP Embedding / SQLite I/O 卸载至线程池，绝不阻塞 FastAPI 事件循环"""
+        return await asyncio.to_thread(self.search, query, top_k)
 
     def _bm25_rank(self, query: str, docs: list[dict[str, Any]]) -> list[tuple[float, dict[str, Any]]]:
         q_tokens = _tokenize_zh(query)

@@ -27,6 +27,15 @@ class WeChatShopAdapter(ChannelAdapter):
         self._access_token: str = ""
         self._expires_at: float = 0.0
         self._token_lock = asyncio.Lock()
+        self._http_client: httpx.AsyncClient | None = None
+        # 45 秒商品与库存短时缓存，避免同轮/高频咨询反复触发 1-2s 远程拉取
+        self._products_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._stock_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(timeout=12.0)
+        return self._http_client
 
     @property
     def mode_name(self) -> str:
@@ -37,18 +46,18 @@ class WeChatShopAdapter(ChannelAdapter):
             if not force_refresh and self._access_token and time.time() < self._expires_at - 120:
                 return self._access_token
 
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(
-                    f"{self.BASE_URL}/cgi-bin/stable_token",
-                    json={
-                        "grant_type": "client_credential",
-                        "appid": self.app_id,
-                        "secret": self.app_secret,
-                        "force_refresh": force_refresh,
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
+            client = self._get_client()
+            resp = await client.post(
+                f"{self.BASE_URL}/cgi-bin/stable_token",
+                json={
+                    "grant_type": "client_credential",
+                    "appid": self.app_id,
+                    "secret": self.app_secret,
+                    "force_refresh": force_refresh,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
 
             if "access_token" not in data:
                 raise WeChatShopError(f"获取 stable_token 失败: {data}")
@@ -60,32 +69,48 @@ class WeChatShopAdapter(ChannelAdapter):
     async def _post_api(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         token = await self.get_access_token()
         url = f"{self.BASE_URL}{path}"
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            resp = await client.post(url, params={"access_token": token}, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        client = self._get_client()
+        resp = await client.post(url, params={"access_token": token}, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
 
         # Token 失效码（40001 / 42001）自动刷新重试一次
         if data.get("errcode") in (40001, 42001):
             token = await self.get_access_token(force_refresh=True)
-            async with httpx.AsyncClient(timeout=12.0) as client:
-                resp = await client.post(url, params={"access_token": token}, json=payload)
-                resp.raise_for_status()
-                data = resp.json()
+            resp = await client.post(url, params={"access_token": token}, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
 
         if data.get("errcode", 0) != 0:
             raise WeChatShopError(f"调用 {path} 失败: errcode={data.get('errcode')}, errmsg={data.get('errmsg')}")
         return data
 
     async def send_text(self, buyer_id: str, text: str) -> dict[str, Any]:
-        """向微信小店买家发送文本消息（微信小店自研客服 commkf/sendmsg 官方协议）"""
-        payload = {
-            "request_id": str(uuid.uuid4()),
-            "open_id": buyer_id,
-            "msg_type": "text",
-            "text": {"content": text},
-        }
-        return await self._post_api("/channels/ec/commkf/sendmsg", payload)
+        """向微信小店买家发送文本消息（超 500 字自动安全分片，遵循 commkf/sendmsg 官方协议）"""
+        max_chunk = 500
+        chunks: list[str] = []
+        remaining = (text or "").strip()
+        while len(remaining) > max_chunk:
+            cut = remaining.rfind("\n", 0, max_chunk)
+            if cut <= 100:
+                cut = max_chunk
+            chunks.append(remaining[:cut].strip())
+            remaining = remaining[cut:].strip()
+        if remaining:
+            chunks.append(remaining)
+
+        last_res: dict[str, Any] = {"errcode": 0, "errmsg": "ok"}
+        for idx, chunk in enumerate(chunks):
+            payload = {
+                "request_id": str(uuid.uuid4()),
+                "open_id": buyer_id,
+                "msg_type": "text",
+                "text": {"content": chunk},
+            }
+            last_res = await self._post_api("/channels/ec/commkf/sendmsg", payload)
+            if idx < len(chunks) - 1:
+                await asyncio.sleep(0.2)
+        return last_res
 
     @staticmethod
     def _format_sku_label(sku: dict[str, Any], index: int) -> str:
@@ -142,6 +167,10 @@ class WeChatShopAdapter(ChannelAdapter):
         }
 
     async def list_products(self) -> list[dict[str, Any]]:
+        now = time.time()
+        if self._products_cache and now - self._products_cache[0] < 45.0:
+            return self._products_cache[1]
+
         data = await self._post_api("/channels/ec/product/list/get", {"status": 5, "page_size": 10})
         product_ids = [str(pid) for pid in (data.get("product_ids") or [])]
         if not product_ids:
@@ -158,29 +187,40 @@ class WeChatShopAdapter(ChannelAdapter):
                 return {"product_id": pid, "name": f"商品 {pid}", "price": 0.0, "stock": {}, "total_stock": 0}
 
         results = await asyncio.gather(*(_fetch_one(pid) for pid in product_ids[:10]))
-        return [r for r in results if r is not None]
+        out = [r for r in results if r is not None]
+        self._products_cache = (now, out)
+        return out
 
     async def get_product_stock(self, product_id: str) -> dict[str, Any]:
-        detail = await self._post_api("/channels/ec/product/get", {"product_id": str(product_id), "data_type": 1})
+        pid_str = str(product_id)
+        now = time.time()
+        cached = self._stock_cache.get(pid_str)
+        if cached and now - cached[0] < 45.0:
+            return cached[1]
+
+        detail = await self._post_api("/channels/ec/product/get", {"product_id": pid_str, "data_type": 1})
         product = detail.get("product")
         if not product:
             return {}
 
-        live_stocks: dict[str, int] = {}
-        for sku in product.get("skus") or []:
+        skus = [sku for sku in (product.get("skus") or []) if sku.get("sku_id")]
+
+        async def _fetch_sku(sku: dict[str, Any]) -> tuple[str, int]:
             sku_id = str(sku.get("sku_id", ""))
-            if not sku_id:
-                continue
             try:
                 sdata = await self._post_api(
                     "/channels/ec/product/stock/get",
-                    {"product_id": str(product_id), "sku_id": sku_id},
+                    {"product_id": pid_str, "sku_id": sku_id},
                 )
-                live_stocks[sku_id] = int((sdata.get("data") or {}).get("total_stock_num", sku.get("stock_num", 0)))
+                return sku_id, int((sdata.get("data") or {}).get("total_stock_num", sku.get("stock_num", 0)))
             except Exception:
-                live_stocks[sku_id] = int(sku.get("stock_num", 0) or 0)
+                return sku_id, int(sku.get("stock_num", 0) or 0)
 
-        return self._normalize_product(product, live_stocks=live_stocks)
+        pairs = await asyncio.gather(*(_fetch_sku(s) for s in skus)) if skus else []
+        live_stocks = dict(pairs)
+        normalized = self._normalize_product(product, live_stocks=live_stocks)
+        self._stock_cache[pid_str] = (now, normalized)
+        return normalized
 
     async def list_orders(self, buyer_id: str) -> list[dict[str, Any]]:
         # 微信小店 order/list/get 需要 create_time_range（近 7 天）并按当前 buyer openid 过滤防止越权
@@ -256,8 +296,8 @@ class WeChatShopAdapter(ChannelAdapter):
         order = data.get("order")
         if not order:
             return None
-        # 二次校验归属，防止提示词注入套取其他买家订单
-        if order.get("openid") and order.get("openid") != buyer_id:
+        # Fail-Closed 身份强隔离：必须明确存在 openid 且与当前买家完全一致，绝不放行空 openid
+        if not order.get("openid") or order.get("openid") != buyer_id:
             return None
         return self._normalize_order(order)
 
@@ -280,7 +320,8 @@ class WeChatShopAdapter(ChannelAdapter):
                     {"after_sale_order_id": str(as_id)},
                 )
                 order = detail.get("after_sale_order") or {}
-                if order and (not order.get("openid") or order.get("openid") == buyer_id):
+                # Fail-Closed 身份强隔离：仅匹配明确归属当前买家的售后单
+                if order and order.get("openid") == buyer_id:
                     refund_cents = int((order.get("refund_info") or {}).get("amount", 0) or 0)
                     matched.append(
                         {
@@ -308,12 +349,13 @@ class WeChatShopAdapter(ChannelAdapter):
         )
 
     async def download_media(self, media_id: str) -> bytes | None:
-        """按 media_id 下载买家发送的微信小店临时图片（用于多模态视觉识别，限 5MB 以内）"""
+        """按 media_id 下载买家发送的微信小店临时图片（支持 Token 失效刷新重试，限 5MB 以内）"""
         if not media_id:
             return None
-        try:
-            token = await self.get_access_token()
-            async with httpx.AsyncClient(timeout=10.0) as client:
+        client = self._get_client()
+        for force in (False, True):
+            try:
+                token = await self.get_access_token(force_refresh=force)
                 resp = await client.get(
                     f"{self.BASE_URL}/cgi-bin/media/get",
                     params={"access_token": token, "media_id": media_id},
@@ -321,9 +363,16 @@ class WeChatShopAdapter(ChannelAdapter):
                 resp.raise_for_status()
                 ctype = resp.headers.get("content-type", "").lower()
                 if "json" in ctype or "text" in ctype:
+                    try:
+                        err = resp.json()
+                        if err.get("errcode") in (40001, 42001) and not force:
+                            continue
+                    except Exception:
+                        pass
                     return None
                 if len(resp.content) > 5 * 1024 * 1024:
                     return None
                 return resp.content
-        except Exception:
-            return None
+            except Exception:
+                return None
+        return None
