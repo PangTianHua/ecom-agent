@@ -6,18 +6,21 @@ from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
 
 
-IntentType = Literal["presales", "order", "aftersale", "policy", "chitchat", "handoff"]
+IntentType = Literal["presales", "calc", "order", "aftersale", "policy", "chitchat", "handoff"]
 ActorRole = Literal["buyer", "staff", "admin"]
 
 
 @dataclass(frozen=True)
 class CardPayload:
-    """微信小店或工作台入站的结构化商品/订单卡片信息"""
+    """微信小店或工作台入站的结构化卡片/图片载荷"""
 
-    card_type: Literal["product", "order", "unknown"]
+    card_type: Literal["product", "order", "image", "unknown"]
     product_id: str = ""
     order_id: str = ""
     title: str = ""
+    media_id: str = ""
+    pic_url: str = ""
+    vision_summary: str = ""
     raw_preview: str = ""
 
 
@@ -66,6 +69,7 @@ class EcomGraphState(TypedDict, total=False):
     allowed_tools: list[str]
     long_term_memories: list[dict[str, Any]]
     memory_cleared_by_buyer: bool
+    image_analysis: str
 
     # 执行控制与安全审计
     tool_rounds: int

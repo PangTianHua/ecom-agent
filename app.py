@@ -206,7 +206,29 @@ def _extract_wechat_kf_event(data: dict[str, Any]) -> tuple[str, str, str, str, 
         )
         text = f"🧾 [买家发送了订单卡片，订单号: {oid or '未携带'}] 请帮我查一下这笔订单的最新状态和物流。"
     elif msg_type == "image" or isinstance(src.get("image"), dict) or isinstance(data.get("image"), dict):
-        text = "[买家发送了一张图片，请用文字简要说明您遇到的问题或直接回复转人工]"
+        img_obj = src.get("image") if isinstance(src.get("image"), dict) else (data.get("image") if isinstance(data.get("image"), dict) else {})
+        media_id = str(
+            (img_obj or {}).get("media_id")
+            or src.get("media_id")
+            or data.get("MediaId")
+            or data.get("media_id")
+            or ""
+        )
+        pic_url = str(
+            (img_obj or {}).get("pic_url")
+            or (img_obj or {}).get("url")
+            or src.get("pic_url")
+            or data.get("PicUrl")
+            or data.get("pic_url")
+            or ""
+        )
+        card = CardPayload(
+            card_type="image",
+            media_id=media_id,
+            pic_url=pic_url,
+            raw_preview=json.dumps(img_obj or {"media_id": media_id, "pic_url": pic_url}, ensure_ascii=False)[:300],
+        )
+        text = "🖼️ [买家发送了一张图片] 请根据图片情况或补充说明协助买家处理。"
 
     event_label = event or msg_type or "unknown"
     return event_label, buyer_id, text.strip(), msg_id, card
@@ -219,11 +241,13 @@ class BuyerSendRequest(BaseModel):
     buyer_id: str = "buyer_demo_001"
     message: str = ""
     bypass_debounce: bool = False
-    # 模拟买家端支持直接发送结构化商品/订单卡片，与真实微信小店行为一致
-    card_type: str = ""  # "" | "product" | "order"
+    # 模拟买家端支持直接发送结构化商品/订单卡片或图片消息，与真实微信小店行为一致
+    card_type: str = ""  # "" | "product" | "order" | "image"
     product_id: str = ""
     order_id: str = ""
     card_title: str = ""
+    pic_url: str = ""
+    vision_summary: str = ""
 
 
 class StaffReplyRequest(BaseModel):
@@ -284,6 +308,7 @@ async def health() -> dict[str, Any]:
         "budget_exceeded": _is_daily_budget_exceeded(),
         "active_tools": sum(1 for t in tools_desc if t["enabled"] and not t["extension_slot"]),
         "extension_slots": sum(1 for t in tools_desc if t["extension_slot"]),
+        "vision_enabled": agent.image_analyzer.enabled,
         "local_os_notify": settings.enable_local_os_notify,
         "port": settings.port,
         "time": now_iso(),
@@ -409,6 +434,14 @@ async def buyer_send(payload: BuyerSendRequest, request: Request) -> dict[str, A
         card = CardPayload(card_type="order", order_id=oid, title=payload.card_title.strip())
         if not text:
             text = f"🧾 [买家发送了订单卡片，订单号: {oid or '未携带'}] 请帮我查一下这笔订单的状态和物流。"
+    elif payload.card_type == "image":
+        card = CardPayload(
+            card_type="image",
+            pic_url=payload.pic_url.strip(),
+            vision_summary=payload.vision_summary.strip(),
+        )
+        if not text:
+            text = "🖼️ [买家发送了一张图片] 请帮我看看这张图该怎么处理。"
 
     if not text:
         raise HTTPException(status_code=400, detail="消息不能为空")

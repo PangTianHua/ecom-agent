@@ -188,8 +188,12 @@ def extract_objective_slots(user_text: str) -> list[dict[str, str]]:
         if 10 <= val <= 2000:
             found.append({"slot_key": "house_area", "value": f"约 {m_area.group(1)} ㎡"})
 
-    # 2. 常用尺码（如 "穿L码" / "XL码"）
-    m_size = re.search(r"\b(XXS|XS|S|M|L|XL|XXL|2XL|3XL)\s*码?", text, flags=re.IGNORECASE)
+    # 2. 常用尺码（如 "穿L码" / "XL码"；中文字符在正则中属于 \w，不能用 \b）
+    m_size = re.search(
+        r"(?<![A-Za-z0-9])(XXS|XS|S|M|L|XL|XXL|2XL|3XL)(?![A-Za-z0-9])\s*码?",
+        text,
+        flags=re.IGNORECASE,
+    )
     if m_size and any(k in text for k in ("尺码", "码", "穿", "身高", "体重")):
         found.append({"slot_key": "preferred_size", "value": f"{m_size.group(1).upper()} 码"})
 

@@ -42,10 +42,10 @@ class PermissionDecision:
     hitl_payload: dict[str, Any] | None = None
 
 
-# 仅含微信表情/短寒暄的正则判定（用于最小权限：不给 LLM 绑定业务工具，防盲目查商品）
 _WECHAT_EMOJI_RE = re.compile(
-    r"^(?:\[[^\]]{1,16}\]|/:[^\s]{1,8}|[\s\U00010000-\U0010ffff!！?？。，,~～\.哈嗯哦啊呀嘿哈]+)$"
+    r"^(?:\[[^\]]{1,16}\]|/:[^\s]{1,8}|[\s\U00010000-\U0010ffff!！?？。，,~～\.哈嗯哦啊呀嘿]+)$"
 )
+_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 _GREETING_SET = {
     "你好",
     "您好",
@@ -71,7 +71,7 @@ class PermissionPolicyEngine:
     """
     代码级权限策略与安全护栏引擎：
     1. 入口硬护栏（Pre-LLM，0 Token 拦截红线与 Prompt 注入）
-    2. 轻量意图识别与最小权限工具集裁剪（Least Privilege）
+    2. 轻量意图识别（含 calc 精准算价快路径、商品/订单/图片卡片分流）与最小权限工具集裁剪
     3. 工具调用前实时 RBAC + 风险分级裁决（L0-L5）
     4. 回复输出合规检查（防系统提示词泄露、防未付款状态幻觉）
     """
@@ -112,6 +112,7 @@ class PermissionPolicyEngine:
     # 意图 -> 允许暴露的业务域（最小权限原则）
     INTENT_DOMAINS: dict[IntentType, tuple[ToolDomain, ...]] = {
         "chitchat": (),
+        "calc": (ToolDomain.HANDOFF,),  # 外加 tag 匹配 calculate_order_amount，杜绝多余查商品/查政策
         "presales": (ToolDomain.PRESALES, ToolDomain.POLICY, ToolDomain.HANDOFF),
         "order": (ToolDomain.ORDERS, ToolDomain.POLICY, ToolDomain.HANDOFF),
         "aftersale": (ToolDomain.AFTERSALE, ToolDomain.ORDERS, ToolDomain.POLICY, ToolDomain.HANDOFF),
@@ -130,23 +131,40 @@ class PermissionPolicyEngine:
         compact = "".join(text.split())
         return any(kw in compact for kw in self.FORGET_MEMORY_KEYWORDS)
 
+    def _is_pure_calc_query(self, text: str) -> bool:
+        """
+        精准算价快路径判定：
+        买家已明确给出 ≥2 个数值与加减/满减/折扣核算意图，且未同时要求查库存/查政策/查订单/退款，
+        直接走 calc 意图仅绑定 calculate_order_amount，将多轮查询压缩为 1 轮极速返回。
+        """
+        nums = _NUMBER_RE.findall(text)
+        if len(nums) < 2:
+            return False
+        calc_hints = ("一共", "总共", "合计", "算一下", "帮我算", "多少钱", "满减", "优惠券", "打折", "折后", "补差价", "加", "减")
+        exclude_hints = ("库存", "有货", "尺码", "发货", "物流", "快递", "订单", "退货", "退款", "售后", "发票", "预约", "在售", "什么商品")
+        return any(k in text for k in calc_hints) and not any(k in text for k in exclude_hints)
+
     def classify_intent(self, text: str, card: CardPayload | None = None) -> IntentType:
-        # 1. 结构化卡片优先路由
+        cleaned = text.strip()
+        lower = cleaned.lower()
+
+        # 1. 结构化卡片/图片优先路由
         if card is not None:
             if card.card_type == "product":
                 return "presales"
             if card.card_type == "order":
                 return "order"
-
-        cleaned = text.strip()
-        lower = cleaned.lower()
+            if card.card_type == "image":
+                if any(k in cleaned for k in ("破损", "坏了", "瑕疵", "污渍", "发错", "退货", "退款", "售后", "漏发")):
+                    return "aftersale"
+                return "presales"
 
         # 2. 纯表情或简短寒暄 -> chitchat（0 工具绑定）
         compact = re.sub(r"[\s，。！？!?,~～]+", "", lower)
         if not cleaned or compact in _GREETING_SET or (len(cleaned) <= 24 and _WECHAT_EMOJI_RE.match(cleaned)):
             return "chitchat"
 
-        # 3. 售后 / 退款意图优先（避免被“订单”词误吞）
+        # 3. 售后 / 退款意图优先
         if any(k in cleaned for k in ("退款", "退货", "换货", "售后", "补发", "仅退款", "退掉", "申请退", "同意退")):
             return "aftersale"
 
@@ -158,7 +176,11 @@ class PermissionPolicyEngine:
         if any(k in cleaned for k in ("发票", "开票", "抬头", "税号", "运费险", "七天无理由", "7天无理由", "政策", "保洁怎么预约", "怎么预约")):
             return "policy"
 
-        # 6. 售前导购 / 算价 / 商品库存咨询（默认业务域）
+        # 6. 精准算价快路径（直达 AST 算术沙箱，1 轮出结果）
+        if self._is_pure_calc_query(cleaned):
+            return "calc"
+
+        # 7. 默认售前导购
         return "presales"
 
     def get_domain_prompt_addon(self, intent: IntentType, card: CardPayload | None = None) -> str:
@@ -173,9 +195,26 @@ class PermissionPolicyEngine:
                     f"【当前卡片指引】买家发送了订单卡片（订单号: {card.order_id or '未知'}）。"
                     "请优先调用 `get_order` 核实该订单是否属于当前买家及真实状态（特别核对 `status_text` 与 `is_paid`），再精准解答。"
                 )
+            if card.card_type == "image":
+                if card.vision_summary:
+                    return (
+                        f"【当前图片视觉识别结果】{card.vision_summary}\n"
+                        "请结合上述图片内容与买家文字精准协助；若涉及商品破损/售后定责，先安抚并核实订单/售后单或引导转人工；"
+                        "若为房屋/保洁现场照片，可结合面积与项目给出清晰服务建议。"
+                    )
+                return (
+                    "【当前场景：买家发送了图片（当前未启用视觉识别模型）】"
+                    "请先礼貌说明已收到图片，并根据常见电商场景主动给出清晰指引："
+                    "如果是商品破损/售后凭证，请买家补充订单号或直接回复「转人工」由人工查看原图处理；"
+                    "如果是房屋照片咨询保洁报价，可顺便告知大致面积与想做的项目。"
+                )
 
         addons: dict[IntentType, str] = {
             "chitchat": "【当前场景：轻寒暄/表情】直接亲切简短回应（1~2句），不要强行推销商品。",
+            "calc": (
+                "【当前场景：精准金额核算（快路径）】买家已给出明确单价、数量或优惠条件。"
+                "请直接调用一次 `calculate_order_amount` 算出精确结果后立即答复买家，不要多余查询其他工具。"
+            ),
             "presales": (
                 "【当前场景：售前导购】价格、规格、库存必须以实时工具查询为准；"
                 "涉及多件总价、面积加价、优惠减免或补差价计算时，务必调用 `calculate_order_amount` 精确计算，严禁心算。"
@@ -199,9 +238,9 @@ class PermissionPolicyEngine:
         actor_role: str,
         registry: ToolRegistry,
     ) -> list[str]:
-        domains = self.INTENT_DOMAINS.get(intent, ())
-        if not domains:
+        if intent == "chitchat":
             return []
+        domains = self.INTENT_DOMAINS.get(intent, ())
         selected: list[str] = []
         for spec in registry.list_enabled():
             if actor_role not in spec.allowed_roles:
@@ -269,12 +308,10 @@ class PermissionPolicyEngine:
         if not reply:
             return reply
 
-        # 1. 防止意外泄露系统提示词内部指令片段
-        leak_markers = ("核心工作原则：", "SYSTEM_PROMPT", "【当前场景：", "【历史客观偏好")
+        leak_markers = ("核心工作原则：", "SYSTEM_PROMPT", "【当前场景：", "【历史客观业务参考")
         if any(m in reply for m in leak_markers):
             return "您好，请问您想咨询店铺的哪款商品、订单物流或售后服务呢？我可以为您实时查询。"
 
-        # 2. 防止把未付款（status_code=10 / is_paid=False）误答成“已付款/正在退款”
         has_unpaid_only = False
         for item in tool_audit_log:
             if item.get("tool") in ("list_orders", "get_order"):

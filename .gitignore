@@ -17,8 +17,9 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Local session notes
+# Local session notes & eval outputs
 SESSION_HANDOFF.md
+eval/reports/
 
 # OS & editor files
 .DS_Store

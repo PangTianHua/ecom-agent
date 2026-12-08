@@ -53,7 +53,11 @@
 │   ├── 04-部署与运维指南.md
 │   └── 05-测试与Badcase复盘.md
 ├── tests/
-│   └── test_langgraph_agent.py     # 权限/沙箱/记忆/原生HITL/卡片/降级全量自动化测试
+│   └── test_langgraph_agent.py     # 权限/沙箱/记忆/原生HITL/卡片/多模态全量自动化测试
+├── eval/
+│   ├── dataset_50.json             # 50 题电商全场景自动化 Eval 评测集
+│   ├── run_eval.py                 # offline / live 评测运行器（输出通过率、P50/P95 延迟报告）
+│   └── export_archives.py          # 将本机 data/archives/ 归档脱敏导出为 Eval 候选样本
 └── src/
     ├── config.py                   # 配置加载（渠道/LLM/风控阈值/预算/通知）
     ├── storage.py                  # SQLite 业务存储（sessions/messages/approvals/events/daily_usage）
@@ -63,6 +67,7 @@
     ├── agent/                      # LangGraph v1.x 核心模块包
     │   ├── state.py                # EcomGraphState / BuyerRuntimeContext / CardPayload
     │   ├── llm.py                  # ChatOpenAICompatible（MiniMax/DeepSeek/Qwen 适配与重试）
+    │   ├── multimodal.py           # 可插拔图片多模态视觉识别（支持 Vision API + 优雅降级）
     │   ├── permissions.py          # L0-L5 权限策略引擎、红线硬护栏与输出合规校验
     │   ├── sandbox.py              # ToolSandbox + SafeMathSandbox（AST 白名单）+ PII 脱敏
     │   ├── memory.py               # SqliteMemoryStore（长期客观槽位）+ Tool-Pair-Safe 裁剪器
@@ -105,5 +110,5 @@ uv run python -m unittest discover -s tests -v
 ## Roadmap
 - [x] **Phase 1**：微信小店安全模式回调、多渠道抽象、SQLite 持久化、防抖/去重、状态机与双视角工作台
 - [x] **Phase 2**：MiniMax ReAct Function Calling、零依赖中文 RAG、10 类真实生产 Badcase 复盘修复、归档清空与客户备注
-- [x] **Phase 3（v0.3.0）**：LangGraph v1.x 全面重构、L0–L5 权限策略引擎、自研双层沙箱、防冲突分层记忆、原生 `interrupt()`/`Command(resume=...)` HITL、日级 Token 熔断、三层强提醒与完整中文文档体系
-- [ ] **Phase 4**：接入 Google Gemini `gemini-embedding-2` Hybrid RRF RAG + 50 题自动化 Eval 评测基准 + Docker Compose 云端部署包
+- [x] **Phase 3（v0.3.0）**：LangGraph v1.x 全面重构、L0–L5 权限策略引擎、自研双层沙箱、防冲突分层记忆、原生 `interrupt()`/`Command(resume=...)` HITL、日级 Token 熔断、三层强提醒、多模态图片通道、50 题自动化 Eval 基准与完整中文文档体系
+- [ ] **Phase 4**：接入 Google Gemini `gemini-embedding-2` Hybrid RRF RAG + Docker Compose 云端一键部署包

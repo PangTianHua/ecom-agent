@@ -4,11 +4,24 @@
 
 ---
 
-## 1. 自动化测试套件（`tests/test_langgraph_agent.py`）
+## 1. 自动化测试与 50 题 Eval 评测体系
 
-运行命令：
+### 1.1 单元与集成测试（`tests/test_langgraph_agent.py`）
 ```bash
 uv run python -m unittest discover -s tests -v
+```
+
+### 1.2 50 题电商自动化 Eval 评测基准（`eval/`）
+覆盖红线护栏、寒暄 0 工具、AST 算价快路径、售前与商品卡片、售中与订单卡片、政策 RAG、售后 HITL、多模态图片、隐私遗忘权与沙箱攻击拦截 10 大场景（共 50 题）：
+```bash
+# 毫秒级全量 50 题管线评测（输出 Markdown/JSON 报告至 eval/reports/）
+uv run python eval/run_eval.py --mode offline
+
+# 调用真实大模型（MiniMax-M3）端到端评测（支持 --limit N 抽样）
+uv run python eval/run_eval.py --mode live --limit 15
+
+# 将本机 data/archives/*.json 真实微信测试归档一键脱敏导出为 Eval 候选集
+uv run python eval/export_archives.py
 ```
 
 ### 覆盖测试矩阵

@@ -94,6 +94,6 @@ def register_presales_tools(registry: ToolRegistry, adapter: ChannelAdapter) -> 
             permission=PermissionLevel.L0_READ_PUBLIC,
             args_schema=CalculateOrderAmountArgs,
             handler=handle_calculate_order_amount,
-            tags=("presales", "aftersale", "math_sandbox"),
+            tags=("presales", "aftersale", "calc", "math_sandbox"),
         )
     )
