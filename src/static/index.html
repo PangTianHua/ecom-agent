@@ -3,36 +3,40 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>微信小店智能客服 Agent · Phase 2 双视角工作台</title>
+  <title>微信小店智能客服 Agent · LangGraph 双视角工作台</title>
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0b1120; color: #e2e8f0; }
-    .wrap { max-width: 1280px; margin: 0 auto; padding: 18px 16px 28px; }
+    .wrap { max-width: 1320px; margin: 0 auto; padding: 18px 16px 28px; }
     header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; border-bottom: 1px solid #1e293b; padding-bottom: 12px; }
     h1 { font-size: 19px; margin: 0; }
     .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; border: 1px solid #334155; background: #1e293b; color: #94a3b8; }
     .badge.mock { background: #1d4ed822; color: #60a5fa; border-color: #2563eb66; }
     .badge.live { background: #10b98122; color: #34d399; border-color: #10b98166; }
+    .badge.graph { background: #7c3aed22; color: #c4b5fd; border-color: #7c3aed66; }
+    .badge.warn { background: #f59e0b22; color: #fbbf24; border-color: #f59e0b66; }
     .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
     .tab-btn { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; padding: 8px 16px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 14px; }
     .tab-btn.active { background: #2563eb; border-color: #3b82f6; color: #fff; }
     .panel { display: none; }
     .panel.active { display: grid; gap: 16px; }
     .panel-buyer { grid-template-columns: 1.35fr 1fr; }
-    .panel-staff { grid-template-columns: 290px 1.3fr 320px; }
-    @media (max-width: 960px) { .panel-buyer, .panel-staff { grid-template-columns: 1fr; } }
+    .panel-staff { grid-template-columns: 280px 1.35fr 340px; }
+    @media (max-width: 1024px) { .panel-buyer, .panel-staff { grid-template-columns: 1fr; } }
     .card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; min-height: 0; }
-    .card h2 { font-size: 14px; margin: 0 0 10px; color: #94a3b8; display: flex; justify-content: space-between; align-items: center; }
+    .card h2 { font-size: 14px; margin: 0 0 10px; color: #94a3b8; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    .chat-box { height: 400px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 6px 4px; background: #0b1120; border-radius: 8px; border: 1px solid #1e293b; }
-    .msg { max-width: 86%; padding: 9px 12px; border-radius: 10px; line-height: 1.5; font-size: 13.5px; white-space: pre-wrap; word-break: break-word; }
+    .chat-box { height: 410px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 8px 6px; background: #0b1120; border-radius: 8px; border: 1px solid #1e293b; }
+    .msg { max-width: 88%; padding: 9px 12px; border-radius: 10px; line-height: 1.5; font-size: 13.5px; white-space: pre-wrap; word-break: break-word; }
     .msg.buyer { align-self: flex-end; background: #2563eb; color: #fff; }
     .msg.ai { align-self: flex-start; background: #1e293b; border: 1px solid #334155; }
     .msg.human_staff { align-self: flex-start; background: #064e3b; border: 1px solid #059669; color: #ecfdf5; }
     .meta { font-size: 11px; color: #94a3b8; margin-top: 5px; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+    .trace-line { font-size: 10.5px; color: #64748b; margin-top: 3px; font-family: ui-monospace, SFMono-Regular, monospace; }
     .tag { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 11px; }
     .tag.tool { background: #7c3aed33; color: #c4b5fd; border: 1px solid #7c3aed66; }
+    .tag.perm { background: #0284c733; color: #7dd3fc; border: 1px solid #0284c766; }
     .tag.AI_ACTIVE { background: #10b98122; color: #34d399; border: 1px solid #10b98155; }
     .tag.WAITING_APPROVAL { background: #f59e0b22; color: #fbbf24; border: 1px solid #f59e0b66; }
     .tag.HUMAN_HANDOFF { background: #ef444422; color: #fca5a5; border: 1px solid #ef444466; }
@@ -42,16 +46,19 @@
     .btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; font-weight: 600; }
     .btn.primary:hover { background: #1d4ed8; }
     .btn.ok { background: #059669; border-color: #10b981; color: #fff; }
+    .btn.warn { background: #d97706; border-color: #f59e0b; color: #fff; }
     .btn.danger { background: #dc2626; border-color: #ef4444; color: #fff; }
     input, select { background: #0b1120; border: 1px solid #334155; border-radius: 8px; padding: 8px 10px; color: #fff; font-size: 13px; }
     .input-row { display: flex; gap: 8px; margin-top: 8px; }
     .input-row input { flex: 1; }
-    .session-list { display: flex; flex-direction: column; gap: 8px; max-height: 500px; overflow-y: auto; }
+    .session-list { display: flex; flex-direction: column; gap: 8px; max-height: 540px; overflow-y: auto; }
     .session-item { padding: 10px; border-radius: 8px; background: #0b1120; border: 1px solid #1e293b; cursor: pointer; }
     .session-item.active { border-color: #3b82f6; background: #172554; }
     .session-preview { font-size: 12px; color: #94a3b8; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .approval-card { background: #0b1120; border: 1px solid #f59e0b55; border-radius: 8px; padding: 10px; margin-bottom: 10px; font-size: 12.5px; }
-    .events { height: 480px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11.5px; display: flex; flex-direction: column; gap: 8px; }
+    .approval-card { background: #0b1120; border: 1px solid #f59e0b66; border-radius: 8px; padding: 10px; margin-bottom: 10px; font-size: 12.5px; }
+    .approval-card.pending { border-color: #fbbf24; box-shadow: 0 0 0 1px rgba(251,191,36,0.25); }
+    .mem-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #0b1120; border: 1px solid #1e293b; border-radius: 7px; padding: 7px 9px; margin-bottom: 6px; font-size: 12px; }
+    .events { height: 500px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11.5px; display: flex; flex-direction: column; gap: 8px; }
     .evt { background: #0b1120; border: 1px solid #1e293b; border-radius: 7px; padding: 8px; word-break: break-all; }
     .evt-head { color: #38bdf8; margin-bottom: 3px; }
     .hint { font-size: 12px; color: #94a3b8; margin: 4px 0 8px; }
@@ -62,30 +69,33 @@
     .session-item.needs-human { border-color: #ef4444; background: #2a1215; }
     .chk-row { display: flex; align-items: center; gap: 14px; font-size: 12px; color: #94a3b8; margin-top: 8px; flex-wrap: wrap; }
     .chk-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+    .right-stack { display: flex; flex-direction: column; gap: 14px; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
-      <h1>微信小店智能客服 Agent · Phase 2 智能联调工作台</h1>
+      <h1>微信小店智能客服 Agent · LangGraph v1.x 双视角工作台</h1>
       <div class="badges">
         <span id="modeBadge" class="badge mock">模式加载中...</span>
+        <span class="badge graph">Engine: LangGraph</span>
         <span id="llmBadge" class="badge live">LLM: 加载中...</span>
-        <span id="debounceBadge" class="badge">防抖窗口: -</span>
+        <span id="usageBadge" class="badge">今日Token: 0</span>
         <span id="handoffBadge" class="badge">待人工: 0</span>
         <span id="pendingBadge" class="badge">待审批: 0</span>
         <button id="soundToggleBtn" class="btn" onclick="toggleSound()">🔔 提示音: 开</button>
+        <button class="btn" onclick="testApprovalSound()">试听审批音</button>
       </div>
     </header>
 
     <div id="alertBanner" class="alert-banner">
-      <span id="alertBannerText">🔔 有买家请求人工接管！</span>
+      <span id="alertBannerText">🔔 有高危退款待审批或买家请求人工接管！</span>
       <button class="btn primary" onclick="jumpToFirstAlert()">立即前往处理</button>
     </div>
 
     <div class="tabs">
       <button id="tabBtnBuyer" class="tab-btn active" onclick="switchTab('buyer', this)">1. 模拟买家端</button>
-      <button id="tabBtnStaff" class="tab-btn" onclick="switchTab('staff', this)">2. 人工客服接管 &amp; 审批台 <span id="staffTabBadge" class="unread-dot" style="display:none;margin-left:4px;">0</span></button>
+      <button id="tabBtnStaff" class="tab-btn" onclick="switchTab('staff', this)">2. 人工客服接管 &amp; HITL 审批台 <span id="staffTabBadge" class="unread-dot" style="display:none;margin-left:4px;">0</span></button>
     </div>
 
     <!-- Tab 1: 模拟买家 -->
@@ -96,17 +106,20 @@
           <span class="row">
             <span style="font-size:12px;">买家ID:</span>
             <input id="buyerIdInput" value="buyer_demo_001" style="width:140px;padding:4px 8px;" onchange="loadBuyerMessages()" />
-            <span id="buyerStateTag" class="tag AI_ACTIVE">AI_ACTIVE</span>
-            <button class="btn" onclick="resetSession(document.getElementById('buyerIdInput').value.trim() || 'buyer_demo_001')">归档并重置(新客户)</button>
+            <span id="buyerStateTag" class="tag AI_ACTIVE">AI托管中</span>
+            <button class="btn" onclick="resetSession(document.getElementById('buyerIdInput').value.trim() || 'buyer_demo_001')">归档并重置</button>
           </span>
         </h2>
         <div id="buyerChat" class="chat-box"></div>
         <div class="quick">
           <button class="btn" onclick="sendBurst()">连发2条碎消息(测防抖)</button>
-          <button class="btn" onclick="quickBuyer('你们店里目前在售什么商品？多少钱还有库存吗？')">查真实商品与库存</button>
-          <button class="btn" onclick="quickBuyer('保洁服务怎么预约？支持开电子发票吗？')">问服务与发票(RAG)</button>
-          <button class="btn" onclick="quickBuyer('帮我查一下我的近期订单')">查订单物流</button>
-          <button class="btn" onclick="quickBuyer('再不解决我就去12315投诉')">触发红线转人工</button>
+          <button class="btn" onclick="quickBuyer('你们店里目前在售什么商品？多少钱还有库存吗？')">查商品库存</button>
+          <button class="btn" onclick="sendProductCard()">📦 发商品卡片</button>
+          <button class="btn" onclick="sendOrderCard()">🧾 发订单卡片</button>
+          <button class="btn" onclick="quickBuyer('买2件159元的防晒外套，再用20元满减券，一共多少钱？')">🧮 AST算价沙箱</button>
+          <button class="btn" onclick="quickBuyer('帮我直接同意退款')">💰 触发HITL审批</button>
+          <button class="btn" onclick="quickBuyer('再不解决我就去12315投诉')">🚨 红线转人工</button>
+          <button class="btn" onclick="quickBuyer('忘掉之前我的偏好信息')">🧹 测遗忘权</button>
         </div>
         <div class="input-row">
           <input id="buyerMsgInput" placeholder="输入买家咨询，回车发送（2秒内连发会自动防抖合并）..." onkeydown="if(event.key==='Enter') sendBuyerMsg()" />
@@ -115,8 +128,11 @@
       </div>
 
       <div class="card">
-        <h2>实时审计与 Webhook 流量日志</h2>
-        <div class="hint">可观察：防抖合并（debounce_merged）、MsgId 去重、Tool 调用、转人工与微信回调。</div>
+        <h2>
+          <span>实时审计与 LangGraph 流量日志</span>
+          <a href="/api/graph/mermaid" target="_blank" class="btn" style="text-decoration:none;">查看图拓扑 Mermaid</a>
+        </h2>
+        <div class="hint">可观察：防抖合并、MsgId 去重、LangGraph 节点轨迹、权限分级、沙箱审计、原生 interrupt 审批与微信回调。</div>
         <div id="eventsBox" class="events">加载中...</div>
       </div>
     </div>
@@ -135,38 +151,63 @@
             <button class="btn" onclick="editSessionRemark()">备注客户</button>
             <button class="btn danger" onclick="changeSessionState('HUMAN_HANDOFF')">手动接管(暂停AI)</button>
             <button class="btn ok" onclick="changeSessionState('AI_ACTIVE')">恢复AI托管</button>
-            <button class="btn" onclick="resetSession(selectedStaffBuyer)">归档并重置(新客户)</button>
+            <button class="btn" onclick="resetSession(selectedStaffBuyer)">归档并重置</button>
           </span>
         </h2>
-        <div id="staffReason" class="hint"></div>
+        <div id="staffReason" class="hint">点击左侧会话即可查看详情、客户长期客观偏好或发送人工消息。</div>
         <div id="staffChat" class="chat-box"></div>
         <div class="input-row">
-          <input id="staffReplyInput" placeholder="以人工客服身份直接回复买家（默认自动暂停AI，避免抢话）..." onkeydown="if(event.key==='Enter') sendStaffReply()" />
-          <button class="btn ok" onclick="sendStaffReply()">人工发送</button>
+          <input id="staffReplyInput" placeholder="输入人工客服回复（发送后直达买家并自动同步写入 LangGraph 记忆）..." onkeydown="if(event.key==='Enter') sendStaffReply()" />
+          <button class="btn primary" onclick="sendStaffReply()">人工发送</button>
         </div>
         <div class="chk-row">
-          <label><input type="checkbox" id="autoPauseChk" checked /> 人工发消息时自动暂停 AI（防抢话）</label>
+          <label><input type="checkbox" id="autoPauseChk" checked /> 人工发送后自动暂停 AI（防抢话）</label>
           <label><input type="checkbox" id="notifyResumeChk" checked /> 恢复 AI 托管时自动通知买家</label>
-          <span>提示：买家在人工态下也可自行回复「开启AI」切回智能客服</span>
         </div>
       </div>
 
-      <div class="card">
-        <h2>高危工单审批队列 (HITL)</h2>
-        <div class="hint">金额超过 ¥100 的退款会挂起在此，人工点击同意/拒绝后自动执行业务接口并通知买家。</div>
-        <div id="approvalList">暂无待审批工单</div>
+      <div class="right-stack">
+        <div class="card">
+          <h2>高危操作 HITL 审批队列</h2>
+          <div class="hint">基于 LangGraph 原生 interrupt() 挂起断点；单笔 &gt; ¥100 退款需人工决议后由 Command(resume) 恢复执行。</div>
+          <div id="approvalList">暂无审批单</div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>客户长期记忆（客观业务槽位）</span>
+            <button class="btn" onclick="addMemorySlot()">+ 添加/更新</button>
+          </h2>
+          <div class="hint">仅存客观业务偏好（30天TTL，绝不存手机号/门牌号或主观性格标签），冲突时以买家本轮实时表述为准。</div>
+          <div id="memoryList"><div class="hint">请选择左侧会话查看</div></div>
+        </div>
       </div>
     </div>
   </div>
 
   <script>
+    let selectedStaffBuyer = 'buyer_demo_001';
     let currentTab = 'buyer';
-    let selectedStaffBuyer = '';
-    let sessionsById = {};
     let soundEnabled = true;
     let lastAlertSignature = '';
+    let lastPendingApprovalIds = '';
     let firstAlertBuyerId = '';
-    const BASE_TITLE = '微信小店智能客服 Agent · Phase 2 双视角工作台';
+    let sessionsById = {};
+    let sharedAudioCtx = null;
+    let repeatReminderTimer = null;
+    const BASE_TITLE = '微信小店智能客服 Agent · LangGraph 双视角工作台';
+
+    // 首次点击页面任意位置自动解锁 Web Audio，防止浏览器静音策略拦截审批提示音
+    function ensureAudioCtx() {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!sharedAudioCtx) sharedAudioCtx = new AudioCtx();
+      if (sharedAudioCtx.state === 'suspended') {
+        sharedAudioCtx.resume().catch(() => {});
+      }
+      return sharedAudioCtx;
+    }
+    document.addEventListener('click', () => { ensureAudioCtx(); }, { once: true });
 
     function escapeHtml(str) {
       return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -174,26 +215,35 @@
 
     function displayBuyerName(session) {
       if (!session) return '';
-      if (session.remark && session.remark.trim()) return session.remark.trim();
-      const id = session.buyer_id || '';
-      return id.length > 14 ? id.slice(0, 14) + '…' : id;
+      return session.remark ? `${session.remark}` : session.buyer_id;
     }
 
     function toggleSound() {
       soundEnabled = !soundEnabled;
       document.getElementById('soundToggleBtn').textContent = soundEnabled ? '🔔 提示音: 开' : '🔕 提示音: 关';
-      if (soundEnabled) playAlertTone();
-      if (soundEnabled && 'Notification' in window && Notification.permission === 'default') {
+      if (soundEnabled) {
+        playHandoffTone();
+        if ('Notification' in window && Notification.permission === 'default') {
+          Notification.requestPermission().catch(() => {});
+        }
+      }
+    }
+
+    function testApprovalSound() {
+      soundEnabled = true;
+      document.getElementById('soundToggleBtn').textContent = '🔔 提示音: 开';
+      playApprovalTone();
+      if ('Notification' in window && Notification.permission === 'default') {
         Notification.requestPermission().catch(() => {});
       }
     }
 
-    function playAlertTone() {
+    // 柔和双音：普通转人工提醒
+    function playHandoffTone() {
       if (!soundEnabled) return;
       try {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (!AudioCtx) return;
-        const ctx = new AudioCtx();
+        const ctx = ensureAudioCtx();
+        if (!ctx) return;
         const now = ctx.currentTime;
         [880, 1174.66].forEach((freq, i) => {
           const osc = ctx.createOscillator();
@@ -211,10 +261,38 @@
       } catch {}
     }
 
+    // 醒目三连上行和弦：高危退款 HITL 审批提醒（更容易在嘈杂环境被人工察觉）
+    function playApprovalTone() {
+      if (!soundEnabled) return;
+      try {
+        const ctx = ensureAudioCtx();
+        if (!ctx) return;
+        const now = ctx.currentTime;
+        [880, 1174.66, 1567.98].forEach((freq, i) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(freq, now + i * 0.13);
+          gain.gain.setValueAtTime(0.001, now + i * 0.13);
+          gain.gain.exponentialRampToValueAtTime(0.18, now + i * 0.13 + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.13 + 0.32);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + i * 0.13);
+          osc.stop(now + i * 0.13 + 0.35);
+        });
+      } catch {}
+    }
+
     function sendDesktopNotify(title, body) {
       try {
         if ('Notification' in window && Notification.permission === 'granted') {
-          new Notification(title, { body });
+          const n = new Notification(title, { body });
+          n.onclick = () => {
+            window.focus();
+            jumpToFirstAlert();
+            n.close();
+          };
         }
       } catch {}
     }
@@ -250,34 +328,46 @@
         const roleName = m.role === 'buyer' ? '买家' : (m.role === 'human_staff' ? '人工客服' : 'AI 客服');
         let meta = `<span>${roleName} · ${m.created_at.slice(11)}</span>`;
         if (m.tool_calls && m.tool_calls.length) {
-          meta += m.tool_calls.map(t => `<span class="tag tool">Tool: ${t.tool}</span>`).join('');
+          meta += m.tool_calls.map(t => {
+            const perm = t.permission ? ` [${t.permission.split('_')[0]}]` : '';
+            return `<span class="tag tool">Tool: ${escapeHtml(t.tool)}${escapeHtml(perm)}</span>`;
+          }).join('');
         }
         if (m.latency_ms) {
           meta += `<span>${m.latency_ms}ms</span>`;
         }
-        const safeText = m.content.replace(/&/g, '&amp;').replace(/</g, '&lt;');
-        return `<div class="msg ${m.role}">${safeText}<div class="meta">${meta}</div></div>`;
+        let traceHtml = '';
+        if (m.graph_trace && m.graph_trace.length) {
+          traceHtml = `<div class="trace-line">Graph: ${escapeHtml(m.graph_trace.join(' → '))}</div>`;
+        }
+        return `<div class="msg ${m.role}">${escapeHtml(m.content)}<div class="meta">${meta}</div>${traceHtml}</div>`;
       }).join('');
       if (wasAtBottom) container.scrollTop = container.scrollHeight;
     }
 
-    async function sendBuyerMsg(textOverride = null) {
+    async function sendBuyerMsg(textOverride = null, extra = {}) {
       const buyerId = document.getElementById('buyerIdInput').value.trim() || 'buyer_demo_001';
       const input = document.getElementById('buyerMsgInput');
       const text = (textOverride !== null ? textOverride : input.value).trim();
-      if (!text) return;
-      if (textOverride === null) input.value = '';
+      if (!text && !extra.card_type) return;
+      if (textOverride === null && !extra.card_type) input.value = '';
       await fetch('/api/buyer/send', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({buyer_id: buyerId, message: text})
+        body: JSON.stringify({buyer_id: buyerId, message: text, ...extra})
       });
       await loadBuyerMessages();
       await loadEvents();
     }
 
-    function quickBuyer(text) {
-      sendBuyerMsg(text);
+    function quickBuyer(text) { sendBuyerMsg(text); }
+
+    function sendProductCard() {
+      sendBuyerMsg('', { card_type: 'product', product_id: 'P002', card_title: 'UPF50+ 冰丝防晒外套' });
+    }
+
+    function sendOrderCard() {
+      sendBuyerMsg('', { card_type: 'order', order_id: 'ORD20261206001', card_title: '重磅 280g 纯棉短袖 T 恤' });
     }
 
     async function sendBurst() {
@@ -295,21 +385,75 @@
       renderMessages(document.getElementById('buyerChat'), data.messages);
     }
 
+    function renderMemories(memories) {
+      const el = document.getElementById('memoryList');
+      if (!memories || !memories.length) {
+        el.innerHTML = '<div class="hint">暂无长期业务槽位（买家提到房屋面积/尺码/预约时间/发票偏好后会自动沉淀，30天自动过期）。</div>';
+        return;
+      }
+      el.innerHTML = memories.map(m => `
+        <div class="mem-item">
+          <div>
+            <strong>${escapeHtml(m.slot_label)}</strong>：${escapeHtml(m.value)}
+            <div style="font-size:10.5px;color:#64748b;">更新 ${escapeHtml(String(m.updated_at).slice(0, 10))} · 来源 ${escapeHtml(m.source)}</div>
+          </div>
+          <button class="btn" style="padding:3px 7px;" onclick="deleteMemorySlot('${encodeURIComponent(m.slot_key)}')">删除</button>
+        </div>
+      `).join('');
+    }
+
+    async function addMemorySlot() {
+      if (!selectedStaffBuyer) return;
+      const slotKey = prompt('请输入槽位键（可选：house_area / preferred_size / booking_time_pref / invoice_pref / interested_product / service_requirement）：', 'house_area');
+      if (!slotKey) return;
+      const val = prompt(`请输入「${slotKey}」的客观业务偏好值（严禁输入手机号/门牌号等敏感隐私）：`, '');
+      if (!val) return;
+      const res = await fetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/memories', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({slot_key: slotKey.trim(), value: val.trim()})
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        alert('保存失败：' + (err.detail || res.status));
+        return;
+      }
+      await loadStaffOverview();
+    }
+
+    async function deleteMemorySlot(encodedKey) {
+      if (!selectedStaffBuyer) return;
+      await fetch(`/api/staff/sessions/${encodeURIComponent(selectedStaffBuyer)}/memories/${encodedKey}`, {
+        method: 'DELETE'
+      });
+      await loadStaffOverview();
+    }
+
     async function loadStaffOverview() {
       const res = await fetch('/api/staff/sessions');
       const data = await res.json();
       const modeBadge = document.getElementById('modeBadge');
       modeBadge.className = 'badge ' + (data.channel_mode === 'wechat_live' ? 'live' : 'mock');
       modeBadge.textContent = data.channel_mode === 'wechat_live' ? '微信小店 LIVE 模式' : '本地 MOCK 演示模式';
+
       const llmBadge = document.getElementById('llmBadge');
       llmBadge.className = 'badge ' + (data.llm_configured ? 'live' : 'mock');
       llmBadge.textContent = data.llm_configured ? `LLM: ${data.llm_model}` : 'LLM: 规则降级模式';
-      document.getElementById('debounceBadge').textContent = `防抖窗口: ${data.debounce_seconds}s`;
-      document.getElementById('pendingBadge').textContent = `待审批: ${data.pending_approvals.length}`;
+
+      const used = (data.daily_usage && data.daily_usage.total_tokens) || 0;
+      const budget = data.daily_token_budget || 0;
+      const usageBadge = document.getElementById('usageBadge');
+      usageBadge.textContent = budget ? `今日Token: ${used.toLocaleString()} / ${(budget / 1000).toFixed(0)}k` : `今日Token: ${used}`;
+      usageBadge.className = 'badge ' + (data.budget_exceeded ? 'warn' : '');
+
+      const pendingCount = data.pending_approvals.length;
+      const pendingBadge = document.getElementById('pendingBadge');
+      pendingBadge.textContent = `待审批: ${pendingCount}`;
+      pendingBadge.className = 'badge ' + (pendingCount > 0 ? 'WAITING_APPROVAL' : '');
 
       const handoffSessions = data.sessions.filter(s => s.state === 'HUMAN_HANDOFF');
       const unreadAlertSessions = data.sessions.filter(s => s.state !== 'AI_ACTIVE' || s.unread_count > 0);
-      const totalAlertCount = handoffSessions.length + data.pending_approvals.length;
+      const totalAlertCount = handoffSessions.length + pendingCount;
 
       const handoffBadge = document.getElementById('handoffBadge');
       handoffBadge.textContent = `待人工: ${handoffSessions.length}`;
@@ -324,59 +468,82 @@
       }
 
       const banner = document.getElementById('alertBanner');
+      const pendingIdsStr = data.pending_approvals.map(a => a.id).join(',');
+
       if (totalAlertCount > 0) {
         const parts = [];
+        if (pendingCount > 0) {
+          parts.push(`💰 ${pendingCount} 笔高危退款等待人工审批`);
+        }
         if (handoffSessions.length > 0) {
           const who = displayBuyerName(handoffSessions[0]);
-          parts.push(`${handoffSessions.length} 个会话已转人工接管（${who}：${handoffSessions[0].handoff_reason || '等待人工回复'}）`);
-        }
-        if (data.pending_approvals.length > 0) {
-          parts.push(`${data.pending_approvals.length} 笔高危退款待人工审批`);
+          parts.push(`🙋 ${handoffSessions.length} 个会话已转人工接管（${who}：${handoffSessions[0].handoff_reason || '等待人工回复'}）`);
         }
         document.getElementById('alertBannerText').textContent = '🔔 注意：' + parts.join(' ｜ ');
         banner.classList.add('show');
-        firstAlertBuyerId = (handoffSessions[0] && handoffSessions[0].buyer_id) || (data.pending_approvals[0] && data.pending_approvals[0].buyer_id) || '';
-        document.title = `【🔔待处理(${totalAlertCount})】${BASE_TITLE}`;
+        firstAlertBuyerId = (data.pending_approvals[0] && data.pending_approvals[0].buyer_id) || (handoffSessions[0] && handoffSessions[0].buyer_id) || '';
+        document.title = pendingCount > 0
+          ? `【💰待审批(${pendingCount})】${BASE_TITLE}`
+          : `【🔔待人工(${handoffSessions.length})】${BASE_TITLE}`;
 
-        const sig = unreadAlertSessions.map(s => `${s.buyer_id}:${s.state}:${s.unread_count}`).join('|') + '#' + data.pending_approvals.map(a => a.id).join(',');
+        const sig = unreadAlertSessions.map(s => `${s.buyer_id}:${s.state}:${s.unread_count}`).join('|') + '#' + pendingIdsStr;
         if (lastAlertSignature && sig !== lastAlertSignature) {
-          playAlertTone();
-          sendDesktopNotify('微信小店人工客服提醒', parts.join('；'));
+          if (pendingIdsStr && pendingIdsStr !== lastPendingApprovalIds) {
+            playApprovalTone();
+            sendDesktopNotify('💰 高危退款待人工审批', parts.join('；'));
+          } else {
+            playHandoffTone();
+            sendDesktopNotify('🔔 微信小店人工客服提醒', parts.join('；'));
+          }
         }
         lastAlertSignature = sig;
+        lastPendingApprovalIds = pendingIdsStr;
+
+        // 待审批未处理时每 30 秒温和复响一次，防止人工暂时离开错过审批
+        if (pendingCount > 0 && !repeatReminderTimer) {
+          repeatReminderTimer = setInterval(() => {
+            if (soundEnabled) playApprovalTone();
+          }, 30000);
+        } else if (pendingCount === 0 && repeatReminderTimer) {
+          clearInterval(repeatReminderTimer);
+          repeatReminderTimer = null;
+        }
       } else {
         banner.classList.remove('show');
         document.title = BASE_TITLE;
         lastAlertSignature = 'none';
+        lastPendingApprovalIds = '';
+        if (repeatReminderTimer) {
+          clearInterval(repeatReminderTimer);
+          repeatReminderTimer = null;
+        }
       }
 
       sessionsById = {};
       data.sessions.forEach(s => { sessionsById[s.buyer_id] = s; });
 
-      // 会话列表排序：人工接管/审批中/有未读的置顶，其余按最新时间倒序
       const sortedSessions = [...data.sessions].sort((a, b) => {
-        const pa = (a.state !== 'AI_ACTIVE' ? 2 : 0) + (a.unread_count > 0 ? 1 : 0);
-        const pb = (b.state !== 'AI_ACTIVE' ? 2 : 0) + (b.unread_count > 0 ? 1 : 0);
+        const pa = (a.state === 'WAITING_APPROVAL' ? 4 : (a.state === 'HUMAN_HANDOFF' ? 2 : 0)) + (a.unread_count > 0 ? 1 : 0);
+        const pb = (b.state === 'WAITING_APPROVAL' ? 4 : (b.state === 'HUMAN_HANDOFF' ? 2 : 0)) + (b.unread_count > 0 ? 1 : 0);
         if (pa !== pb) return pb - pa;
-        return (b.updated_at || '').localeCompare(a.updated_at || '');
+        return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
       });
 
       const listEl = document.getElementById('sessionList');
       if (!sortedSessions.length) {
         listEl.innerHTML = '<div class="hint">暂无会话</div>';
       } else {
-        if (!selectedStaffBuyer) selectedStaffBuyer = sortedSessions[0].buyer_id;
         listEl.innerHTML = sortedSessions.map(s => {
-          const needsHuman = s.state !== 'AI_ACTIVE' || s.unread_count > 0;
-          const chTag = s.channel === 'wechat' ? '微信' : '模拟';
-          const titleText = escapeHtml(displayBuyerName(s));
-          const subId = s.remark ? `<div style="font-size:11px;color:#64748b;margin-top:2px;">ID: ${escapeHtml(s.buyer_id.slice(0, 16))}${s.buyer_id.length > 16 ? '…' : ''}${s.note ? ' · ' + escapeHtml(s.note) : ''}</div>` : '';
+          const needs = s.state !== 'AI_ACTIVE' || s.unread_count > 0;
+          const unreadHtml = s.unread_count > 0 ? `<span class="unread-dot">${s.unread_count}</span>` : '';
+          const title = s.remark ? escapeHtml(s.remark) : escapeHtml(s.buyer_id);
+          const subId = s.remark ? `<div style="font-size:11px;color:#64748b;margin-top:2px;">ID: ${escapeHtml(s.buyer_id)} · 轮次e${s.thread_epoch || 1}</div>` : `<div style="font-size:11px;color:#64748b;margin-top:2px;">线程 e${s.thread_epoch || 1}</div>`;
           return `
-          <div class="session-item ${s.buyer_id === selectedStaffBuyer ? 'active' : ''} ${needsHuman ? 'needs-human' : ''}" onclick="selectStaffBuyer('${s.buyer_id}')">
+          <div class="session-item ${s.buyer_id === selectedStaffBuyer ? 'active' : ''} ${needs ? 'needs-human' : ''}" onclick="selectStaffBuyer('${encodeURIComponent(s.buyer_id)}')">
             <div class="row" style="justify-content:space-between;">
-              <strong>[${chTag}] ${titleText}</strong>
+              <strong style="font-size:13px;max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${title}</strong>
               <span class="row" style="gap:4px;">
-                ${s.unread_count > 0 ? `<span class="unread-dot">${s.unread_count}</span>` : ''}
+                ${unreadHtml}
                 <span class="tag ${s.state}">${stateLabel(s.state)}</span>
               </span>
             </div>
@@ -389,23 +556,33 @@
 
       const appEl = document.getElementById('approvalList');
       if (!data.all_approvals.length) {
-        appEl.innerHTML = '<div class="hint">暂无审批记录（在买家端发“帮我同意退款”可触发）</div>';
+        appEl.innerHTML = '<div class="hint">暂无审批记录（在模拟买家端点击「触发HITL审批」可体验 LangGraph 原生中断与恢复）</div>';
       } else {
-        appEl.innerHTML = data.all_approvals.map(a => `
-          <div class="approval-card">
+        appEl.innerHTML = data.all_approvals.map(a => {
+          const p = a.payload || {};
+          const metaLine = [
+            p.aftersale_order_id ? `售后单: ${escapeHtml(p.aftersale_order_id)}` : '',
+            p.order_id ? `订单: ${escapeHtml(p.order_id)}` : '',
+            p.amount ? `金额: ¥${Number(p.amount).toFixed(2)}` : ''
+          ].filter(Boolean).join(' ｜ ');
+          return `
+          <div class="approval-card ${a.status === 'PENDING' ? 'pending' : ''}">
             <div class="row" style="justify-content:space-between;margin-bottom:6px;">
-              <strong>工单 #${a.id} · ${a.action_type}</strong>
-              <span class="tag ${a.status === 'PENDING' ? 'WAITING_APPROVAL' : 'AI_ACTIVE'}">${a.status}</span>
+              <strong>工单 #${a.id} · ${escapeHtml(a.action_type)}</strong>
+              <span class="tag ${a.status === 'PENDING' ? 'WAITING_APPROVAL' : (a.status === 'ESCALATED' ? 'HUMAN_HANDOFF' : 'AI_ACTIVE')}">${escapeHtml(a.status)}</span>
             </div>
-            <div>${a.summary.replace(/</g, '&lt;')}</div>
+            <div>${escapeHtml(a.summary)}</div>
+            ${metaLine ? `<div style="font-size:11.5px;color:#fbbf24;margin-top:4px;">${metaLine}</div>` : ''}
             ${a.status === 'PENDING' ? `
               <div class="row" style="margin-top:8px;">
-                <button class="btn ok" onclick="decideApproval(${a.id}, 'APPROVE')">同意并执行退款</button>
-                <button class="btn danger" onclick="decideApproval(${a.id}, 'REJECT')">拒绝</button>
+                <button class="btn ok" onclick="decideApproval(${a.id}, 'APPROVE')">✅ 同意并执行</button>
+                <button class="btn danger" onclick="decideApprovalWithNote(${a.id}, 'REJECT')">❌ 拒绝</button>
+                <button class="btn warn" onclick="decideApproval(${a.id}, 'ESCALATE')">💬 转人工沟通</button>
               </div>
-            ` : `<div class="hint" style="margin-top:6px;">处理结果：${a.decision_note} (${a.decided_at})</div>`}
+            ` : `<div class="hint" style="margin-top:6px;">处理结果：${escapeHtml(a.decision_note)} (${escapeHtml(a.decided_at)})</div>`}
           </div>
-        `).join('');
+        `;
+        }).join('');
       }
 
       if (selectedStaffBuyer) {
@@ -418,11 +595,12 @@
         const notePart = s.note ? ` ｜ 客户备忘：${s.note}` : '';
         document.getElementById('staffReason').textContent = reasonPart + notePart;
         renderMessages(document.getElementById('staffChat'), msgData.messages);
+        renderMemories(msgData.memories || []);
       }
     }
 
-    function selectStaffBuyer(buyerId) {
-      selectedStaffBuyer = buyerId;
+    function selectStaffBuyer(encodedId) {
+      selectedStaffBuyer = decodeURIComponent(encodedId);
       loadStaffOverview();
     }
 
@@ -460,7 +638,7 @@
       const cur = sessionsById[selectedStaffBuyer] || {};
       const remark = prompt(`给客户「${selectedStaffBuyer}」设置备注名（留空可清除）：`, cur.remark || '');
       if (remark === null) return;
-      const note = prompt(`可选：填写客户备忘信息（如需求/地址/好友身份）：`, cur.note || '');
+      const note = prompt(`可选：填写客户备忘信息（如需求/好友身份）：`, cur.note || '');
       if (note === null) return;
       await fetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/remark', {
         method: 'POST',
@@ -472,24 +650,36 @@
 
     async function resetSession(buyerId) {
       if (!buyerId) return;
-      if (!confirm(`确定归档并清空「${buyerId}」的当前对话吗？\n\n原始记录会自动备份到本机 data/archives/ 目录供后续分析，随后该账号将重置为全新客户。`)) return;
+      if (!confirm(`确定归档并清空「${buyerId}」的短期对话吗？\n\n原记录会自动备份到本机 data/archives/，并切换到全新的 LangGraph 线程。`)) return;
+      const clearLongTerm = confirm('是否同时清空该客户的「长期业务偏好记忆」？\n\n点「确定」= 彻底重置（模拟全新陌生客户）\n点「取消」= 保留长期业务偏好（模拟老客复购）');
       const res = await fetch('/api/staff/sessions/' + encodeURIComponent(buyerId) + '/reset', {
-        method: 'POST'
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({clear_long_term: clearLongTerm})
       });
       const data = await res.json();
-      if (data.archive_file) {
-        alert(`已归档 ${data.deleted_messages} 条消息至本机：\n${data.archive_file}\n\n当前会话已重置为全新客户！`);
-      }
+      alert(
+        `已归档 ${data.deleted_messages} 条消息` +
+        (data.archive_file ? `至：\n${data.archive_file}` : '') +
+        `\n已切换至新线程 e${data.session.thread_epoch}` +
+        (clearLongTerm ? `（并清空 ${data.cleared_long_term_memories} 条长期记忆）` : '（已保留长期业务偏好）')
+      );
       await refreshAll();
     }
 
-    async function decideApproval(id, decision) {
+    async function decideApproval(id, decision, note = '') {
       await fetch(`/api/staff/approvals/${id}/decide`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({decision})
+        body: JSON.stringify({decision, note})
       });
       await refreshAll();
+    }
+
+    async function decideApprovalWithNote(id, decision) {
+      const note = prompt('请输入拒绝原因（留空则使用默认礼貌模板）：', '商品已发出，建议签收拒收或联系人工进一步核实');
+      if (note === null) return;
+      await decideApproval(id, decision, note);
     }
 
     async function loadEvents() {
@@ -502,8 +692,8 @@
       }
       box.innerHTML = data.events.map(e => `
         <div class="evt">
-          <div class="evt-head">[${e.created_at.slice(11)}] ${e.kind} · ${e.source}</div>
-          <div>${JSON.stringify(e.detail).replace(/</g, '&lt;')}</div>
+          <div class="evt-head">[${escapeHtml(e.created_at.slice(11))}] ${escapeHtml(e.kind)} · ${escapeHtml(e.source)}</div>
+          <div>${escapeHtml(JSON.stringify(e.detail))}</div>
         </div>
       `).join('');
     }

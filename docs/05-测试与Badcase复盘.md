@@ -1,0 +1,55 @@
+# 微信小店智能客服 Agent · 测试体系与真实生产 Badcase 复盘
+
+> 本文档记录自动化单测/集成测试覆盖范围、真机微信小店端到端测试用例，以及前期基于真实微信对话日志复盘并根治的 **10 类生产级 Badcase**。
+
+---
+
+## 1. 自动化测试套件（`tests/test_langgraph_agent.py`）
+
+运行命令：
+```bash
+uv run python -m unittest discover -s tests -v
+```
+
+### 覆盖测试矩阵
+
+| 测试分组 | 核心验证项 |
+| :--- | :--- |
+| **1. 权限与防越权** | 红线关键词 0-Token 秒级拦截；纯表情/打招呼 0 工具绑定；Tool Schema 严禁暴露 `buyer_id`（IDOR 防护）；`buyer` 角色禁止调用 `staff` 库存扩展工具；输出合规校验拦截提示词泄露与未付款幻觉 |
+| **2. 自研双层沙箱** | `SafeMathSandbox` 精确算价与恶意注入（`__import__`、属性访问、`9**9**9` 幂运算 DoS）100% 拦截；`ToolSandbox` 超时中断、单轮配额熔断、重复参数死循环检测、60s 写操作幂等锁、手机号/Token PII 自动脱敏与 3000 字截断 |
+| **3. 长短期分层记忆** | 超过 25 轮对话保留最新上下文；`trim_messages_safely` 不切断 `AIMessage(tool_calls)` + `ToolMessage` 配对；人工回复经 `aupdate_state` 同步写入 Checkpoint；长期记忆新值覆写旧值防冲突、30 天 TTL 过期、PII 拒绝入库、买家“遗忘权”即时清空、`thread_epoch` 重置模式切换 |
+| **4. LangGraph 原生 HITL** | 大额退款（> ¥100）在 `hitl_approval_node` 触发原生 `interrupt()` 并持久化至 SQLite `checkpoints.db`；验证 `APPROVE` / `REJECT` / `ESCALATE` 三种 `Command(resume=...)` 精确恢复；验证重启新建 `LangGraphEcomAgent` 实例仍可从 `checkpoints.db` 恢复挂起审批 |
+| **5. 商品/订单卡片与通知** | 微信 `product_share` / `order_share` 结构化提取并精准路由至 `presales` / `order`；`WAITING_APPROVAL` 期间触发红线自动释放断点并转人工；日级 Token 预算超限触发降级熔断 |
+| **6. 零弃用警告校验** | 验证构建与执行 LangGraph v1.x `StateGraph(context_schema=...)` 过程无 `LangGraphDeprecatedSinceV10` 警告 |
+
+---
+
+## 2. 真机微信小店端到端测试用例（6 大场景）
+
+| 场景 | 测试输入 | 预期行为 |
+| :--- | :--- | :--- |
+| **1. 碎消息防抖 + 售前导购** | 2 秒内连发“在吗”+“开荒保洁多少钱” | 日志出现 `debounce_merged`，合并为 1 轮调用真实商品接口并输出纯文本报价（无 `**`） |
+| **2. 结构化卡片识别** | 在微信小店转发商品卡片 / 订单卡片 | 识别为 `CardPayload`，商品卡片自动查实时 SKU 库存，订单卡片强隔离校验归属后回报状态 |
+| **3. AST 算价与政策 RAG** | “买2份199保洁加60元擦玻璃减20券一共多少？支持开电子发票吗？” | 调 `calculate_order_amount` 精确算出 ¥438.00 + 调 `search_shop_policy` 准确答复发票规则 |
+| **4. 长期记忆防冲突与遗忘权** | 先说“我家80平”→ 新对话说“换成120平了”→ 再说“忘掉我之前的信息” | 槽位平滑覆写为 120㎡，AI 不突兀暴露“系统记录”，最后说忘掉即清空长期记忆 |
+| **5. 高危退款 HITL + 审批提示音** | Mock 模式或真实大额售后发送“帮我同意退款” | 图冻结挂起，工作台响起三连审批和弦 + macOS 系统音，人工点同意/拒绝/转人工均可闭环 |
+| **6. 域外婉拒 + 红线转人工 + 开启AI** | 发“教我装 Gemini”→ 发“12315投诉”→ 人工回复 → 买家发“开启AI” | 域外礼貌简短婉拒；红线 0-Token 秒转人工；人工回复自动静音 AI；“开启AI”自助切回 |
+
+---
+
+## 3. 历史 10 类真实生产 Badcase 复盘与架构防线
+
+在早期真实微信小店实测（累计处理 120+ 条真实加密回调对话）中暴露出 10 类典型线上问题，现已全部固化为 LangGraph v1.x 架构防线：
+
+| # | 真实生产 Badcase | 根因分析 | 已固化的架构防线 |
+| :--- | :--- | :--- | :--- |
+| 1 | 超过 20 条消息后 AI 失忆，反复停在最早对话 | SQL 查询写成 `ORDER BY id ASC LIMIT 20` | 改为倒序取最新 N 条再正序；LangGraph 短期记忆由 `AsyncSqliteSaver` + `trim_messages_safely` 管理 |
+| 2 | 人工已接管说话，AI 仍在背后抢话 | 人工回复未自动暂停 AI 且未取消防抖队列 | `staff_reply(auto_pause_ai=True)` 自动切 `HUMAN_HANDOFF`、清防抖并同步注入 Checkpoint |
+| 3 | 转人工无强提醒且买家切不回 AI | 缺乏提示音/横幅，无买家自助恢复指令 | 三层立体强提醒（差异化音频+桌面通知+macOS系统音+Webhook）+ 买家回复「开启AI」自助恢复 |
+| 4 | 未付款订单（`status=10`）被 AI 幻觉说成“已支付可退款” | 微信原始数字状态码未标准化语义 | `WeChatShopAdapter._normalize_order()` 显式翻译 `status_text` 与 `is_paid: false` + 输出合规后置校验 |
+| 5 | 4 轮工具调用后回复为空触发兜底 | 推理模型 `<think>` 吃光 `max_tokens=600` | 提升 `max_tokens=1200` + `agent_reason` 空正文自动补发无工具纯总结 |
+| 6 | 买家聊 Gemini / DeepSeek 时 AI 热情科普跑偏 | 缺少严格电商业务边界约束 | `BASE_SYSTEM_PROMPT` 硬限定电商域边界，域外礼貌 1~2 句婉拒 |
+| 7 | 公网 TLS 瞬断（`SSLV3_ALERT_BAD_RECORD_MAC`）直接降级 | 单次 HTTP 请求无重试 | `invoke_llm_with_retry` 2 次指数退避重试，重试耗尽才路由 `fallback_node` |
+| 8 | 纯微信表情触发商品查询；“找店长”转人工慢 | 未做意图最小工具裁剪，红线词不全 | `chitchat` 绑定 0 工具；红线词表补齐“找店长/找老板/客服经理” 0-Token 拦截 |
+| 9 | 微信聊天出现 `**星号**` 且把在售说成“在下架” | 未清洗 Markdown、未显式标注 `sale_status` | `strip_thinking_tags()` 清理 Markdown + 商品数据显式标注 `sale_status: "在售"` |
+| 10 | 审批等待期买家发投诉被机械回复“正在审核” | `WAITING_APPROVAL` 分支未检查红线升级 | 审批等待期命中红线立即 `Command(resume=ESCALATE)` 释放断点并优先转人工 |

@@ -1,7 +1,7 @@
 [project]
 name = "ecom-agent-demo"
-version = "0.2.0"
-description = "微信小店智能客服 Agent - Phase 1 零依赖轻量部署骨架（含微信安全模式适配、SQLite 持久化、防抖聚合与人工接管工作台）"
+version = "0.3.0"
+description = "微信小店智能客服 Agent - LangGraph v1.x 模块化生产架构（含权限策略引擎、双层安全沙箱、长短期分层记忆、原生 HITL 审批闭环与微信安全模式适配）"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
@@ -9,4 +9,10 @@ dependencies = [
     "httpx>=0.28.0",
     "python-dotenv>=1.0.1",
     "cryptography>=44.0.0",
+    "langgraph>=1.0.0",
+    "langgraph-checkpoint-sqlite>=2.0.0",
+    "aiosqlite>=0.20.0",
+    "langchain>=1.0.0",
+    "langchain-core>=1.0.0",
+    "langchain-openai>=1.0.0",
 ]
