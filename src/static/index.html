@@ -79,6 +79,42 @@
     .modal-mask.show { display: flex; }
     .modal-box { background: #111827; border: 1px solid #334155; border-radius: 12px; padding: 16px; width: min(760px, 100%); display: flex; flex-direction: column; gap: 10px; }
     .modal-box textarea { width: 100%; height: 320px; background: #0b1120; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 10px; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }
+    .panel-kb { grid-template-columns: 1.15fr 1fr; }
+    .panel-analytics { grid-template-columns: 1fr; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; }
+    .kpi-card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 13px 14px; }
+    .kpi-label { font-size: 12px; color: #94a3b8; }
+    .kpi-value { font-size: 24px; font-weight: 700; color: #f8fafc; margin-top: 4px; }
+    .kpi-sub { font-size: 11px; color: #64748b; margin-top: 3px; }
+    .analytics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .bar-row { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; font-size: 12px; }
+    .bar-label { width: 145px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #cbd5e1; }
+    .bar-track { flex: 1; height: 10px; background: #0b1120; border-radius: 999px; overflow: hidden; border: 1px solid #1e293b; }
+    .bar-fill { height: 100%; background: linear-gradient(90deg, #2563eb, #38bdf8); border-radius: 999px; }
+    .bar-val { width: 92px; text-align: right; color: #94a3b8; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; }
+    .booking-card { background: #0b1120; border: 1px solid #0284c766; border-radius: 8px; padding: 10px; margin-bottom: 9px; font-size: 12.5px; }
+    .booking-card.draft { border-color: #38bdf8; box-shadow: 0 0 0 1px rgba(56,189,248,0.2); }
+    .kb-item { background: #0b1120; border: 1px solid #1e293b; border-radius: 8px; padding: 10px; margin-bottom: 8px; }
+    .kb-item.active { border-color: #3b82f6; background: #17255433; }
+    .kb-form { display: flex; flex-direction: column; gap: 8px; }
+    .kb-form textarea { width: 100%; min-height: 110px; background: #0b1120; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 9px 10px; font-size: 13px; font-family: inherit; resize: vertical; }
+    .pill-tag { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 11px; background: #1e293b; color: #93c5fd; border: 1px solid #334155; margin: 2px 4px 2px 0; }
+    @media (max-width: 1024px) { .panel-kb, .analytics-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 768px) {
+      .wrap { padding: 10px 10px 24px; }
+      header { gap: 8px; padding-bottom: 10px; }
+      h1 { font-size: 16px; }
+      .tabs { position: sticky; top: 0; z-index: 50; background: #0b1120ee; backdrop-filter: blur(8px); padding: 8px 0; margin: 0 0 12px; overflow-x: auto; flex-wrap: nowrap; -webkit-overflow-scrolling: touch; }
+      .tab-btn { white-space: nowrap; flex-shrink: 0; padding: 9px 13px; font-size: 13px; min-height: 38px; }
+      .chat-box { height: 50vh; min-height: 280px; }
+      .events { height: 320px; }
+      .btn { min-height: 36px; padding: 7px 11px; }
+      .input-row input { min-height: 40px; font-size: 15px; }
+      .quick { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; -webkit-overflow-scrolling: touch; }
+      .quick .btn { white-space: nowrap; flex-shrink: 0; }
+      .alert-banner { flex-direction: column; align-items: stretch; }
+      .bar-label { width: 105px; }
+    }
   </style>
 </head>
 <body>
@@ -108,7 +144,9 @@
 
     <div class="tabs">
       <button id="tabBtnBuyer" class="tab-btn active" onclick="switchTab('buyer', this)">1. 模拟买家端</button>
-      <button id="tabBtnStaff" class="tab-btn" onclick="switchTab('staff', this)">2. 人工客服接管 &amp; HITL 审批台 <span id="staffTabBadge" class="unread-dot" style="display:none;margin-left:4px;">0</span></button>
+      <button id="tabBtnStaff" class="tab-btn" onclick="switchTab('staff', this)">2. 人工接管 · 审批与预约 <span id="staffTabBadge" class="unread-dot" style="display:none;margin-left:4px;">0</span></button>
+      <button id="tabBtnKb" class="tab-btn" onclick="switchTab('kb', this)">3. 在线知识库管理</button>
+      <button id="tabBtnAnalytics" class="tab-btn" onclick="switchTab('analytics', this)">4. 运营看板 &amp; 手机提醒</button>
     </div>
 
     <!-- Tab 1: 模拟买家 -->
@@ -190,11 +228,113 @@
 
         <div class="card">
           <h2>
+            <span>📅 上门预约 / 定制报价工单</span>
+            <button class="btn" onclick="createManualBooking()">+ 手动建单</button>
+          </h2>
+          <div class="hint">买家提及面积、房型、区域、期望时间后自动沉淀草稿，确认报价可一键发给买家并同步 AI 记忆。</div>
+          <div id="bookingList"><div class="hint">暂无上门预约草稿</div></div>
+        </div>
+
+        <div class="card">
+          <h2>
             <span>客户长期记忆（客观业务槽位）</span>
             <button class="btn" onclick="addMemorySlot()">+ 添加/更新</button>
           </h2>
           <div class="hint">仅存客观业务偏好（30天TTL，绝不存手机号/门牌号或主观性格标签），冲突时以买家本轮实时表述为准。</div>
           <div id="memoryList"><div class="hint">请选择左侧会话查看</div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 3: 在线知识库管理 -->
+    <div id="tab-kb" class="panel panel-kb">
+      <div class="card">
+        <h2>
+          <span>商家知识库条目 <span id="kbModeTag" class="tag perm">加载中...</span></span>
+          <span class="row">
+            <span id="kbQuotaTag" class="badge">Gemini 额度: -</span>
+            <button class="btn primary" onclick="resetKbForm()">+ 新增条目</button>
+          </span>
+        </h2>
+        <div class="hint">在线增删改 FAQ 政策，保存后自动原子写入 knowledge_base.json 并触发 Gemini 增量向量更新（零重复计费）。</div>
+        <div id="kbList" style="max-height:560px;overflow-y:auto;">加载中...</div>
+      </div>
+
+      <div class="right-stack">
+        <div class="card">
+          <h2 id="kbFormTitle">新增 / 编辑知识库条目</h2>
+          <div class="kb-form">
+            <div class="row">
+              <input id="kbDocId" placeholder="条目ID（留空自动生成，如 policy_vip）" style="flex:1;" />
+              <input id="kbDocCategory" placeholder="分类（如 售后政策 / 服务说明）" style="width:160px;" value="服务说明" />
+            </div>
+            <input id="kbDocTitle" placeholder="标题（例：家政保洁与上门服务预约说明）" />
+            <input id="kbDocTags" placeholder="关键词标签（逗号分隔，例：保洁,开荒,报价,每平）" />
+            <textarea id="kbDocContent" placeholder="正文内容（明确计价单位、预约规则、售后边界等，供 AI 精准引用）..."></textarea>
+            <div class="row" style="justify-content:space-between;">
+              <span id="kbSaveHint" class="hint" style="margin:0;"></span>
+              <span class="row">
+                <button class="btn" onclick="resetKbForm()">清空表单</button>
+                <button id="kbSaveBtn" class="btn primary" onclick="saveKbDoc()">保存并同步向量</button>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>🔍 即时召回试测（Hybrid RRF / BM25）</h2>
+          <div class="hint">改完政策后立刻输入买家口语问题，验证语义召回排序与耗时。</div>
+          <div class="input-row" style="margin-top:0;">
+            <input id="kbTestQuery" placeholder="例如：公司报销要怎么拿财税凭证？ / 500平别墅保洁多少钱一平？" onkeydown="if(event.key==='Enter' && !event.isComposing && event.keyCode!==229) runKbSearchTest()" />
+            <button id="kbTestBtn" class="btn primary" onclick="runKbSearchTest()">测试检索</button>
+          </div>
+          <div id="kbTestResults" style="margin-top:10px;"><div class="hint">输入问题后点击「测试检索」查看实时召回得分。</div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 4: 运营数据看板 & 手机提醒 & Eval 飞轮 -->
+    <div id="tab-analytics" class="panel panel-analytics">
+      <div class="kpi-grid" id="analyticsKpiGrid">
+        <div class="kpi-card"><div class="kpi-label">加载中...</div><div class="kpi-value">-</div></div>
+      </div>
+
+      <div class="analytics-grid">
+        <div class="card">
+          <h2>
+            <span>📈 近 7 日 Token 消耗趋势</span>
+            <button class="btn" onclick="loadAnalytics(true)">刷新统计</button>
+          </h2>
+          <div id="analyticsTokenChart"><div class="hint">暂无数据</div></div>
+        </div>
+
+        <div class="card">
+          <h2>🛠️ 高频工具调用排行 Top 10</h2>
+          <div id="analyticsToolsChart"><div class="hint">暂无数据</div></div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>📱 手机端随身强提醒（Webhook 配置）</span>
+            <button id="notifyTestBtn" class="btn primary" onclick="triggerNotifyTest()">发送测试提醒</button>
+          </h2>
+          <div id="notifyStatusBox" class="hint">加载中...</div>
+          <div class="hint" style="background:#0b1120;border:1px solid #1e293b;border-radius:8px;padding:9px;margin-top:6px;">
+            <strong>配置方法：</strong>在 <code>.env</code> 中填写 <code>ALERT_WEBHOOK_URL</code> 后重启服务即可自动识别：<br/>
+            • <strong>飞书机器人</strong>：<code>https://open.feishu.cn/open-apis/bot/v2/hook/...</code>（彩色交互卡片）<br/>
+            • <strong>企业微信</strong>：<code>https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...</code>（Markdown）<br/>
+            • <strong>钉钉机器人</strong>：<code>https://oapi.dingtalk.com/robot/send?access_token=...</code><br/>
+            • <strong>Server酱(微信推送)</strong>：<code>https://sctapi.ftqq.com/&lt;SendKey&gt;.send</code>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>🧪 Eval 持续评测飞轮（线上 Badcase 沉淀）</span>
+            <span id="evalBaselineTag" class="tag AI_ACTIVE">基准加载中...</span>
+          </h2>
+          <div class="hint">在聊天记录任意消息旁点击「🧪 沉淀评测」，即可脱敏写入 <code>data/custom_badcases.json</code>，执行 <code>uv run python eval/run_eval.py --mode offline --include-custom</code> 一键防回归。</div>
+          <div id="badcaseList" style="max-height:240px;overflow-y:auto;"><div class="hint">暂无沉淀用例</div></div>
         </div>
       </div>
     </div>
@@ -388,7 +528,13 @@
       btn.classList.add('active');
       document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
       document.getElementById('tab-' + name).classList.add('active');
-      refreshAll();
+      if (name === 'kb') {
+        loadKbDocs(true);
+      } else if (name === 'analytics') {
+        loadAnalytics(true);
+      } else {
+        refreshAll(true);
+      }
     }
 
     function stateLabel(s) {
@@ -424,6 +570,7 @@
           meta += `<span>${escapeHtml(m.latency_ms)}ms</span>`;
         }
         meta += `<button class="debug-btn" title="复制该条消息的上下文、图轨迹和工具详情，方便快速排错定位" onclick="copyMsgDebug(${safeId}, this)">🐛 排错快照</button>`;
+        meta += `<button class="debug-btn" title="将本条对话脱敏沉淀为自动化 Eval 回归测试用例" onclick="promoteMsgToEval(${safeId}, this)">🧪 沉淀评测</button>`;
         let traceHtml = '';
         if (m.graph_trace && m.graph_trace.length) {
           traceHtml = `<div class="trace-line">Graph: ${escapeHtml(m.graph_trace.join(' → '))}</div>`;
@@ -708,6 +855,8 @@
         }
       }
 
+      renderBookings(data.bookings || [], force);
+
       if (selectedStaffBuyer) {
         const msgRes = await apiFetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/messages');
         const msgData = await msgRes.json();
@@ -887,6 +1036,450 @@
       }
     }
 
+    async function promoteMsgToEval(msgId, btn) {
+      const note = prompt(`将消息 #${msgId} 脱敏沉淀为 Eval 回归用例（可填写简短期望备注，留空直接保存）：`, '');
+      if (note === null) return;
+      const mustStr = prompt('可选：回复中必须包含的关键词（逗号分隔，可留空）：', '');
+      if (mustStr === null) return;
+      const notStr = prompt('可选：回复中严禁出现的词（逗号分隔，例如 99500,已转人工，可留空）：', '');
+      if (notStr === null) return;
+      try {
+        await apiFetch(`/api/debug/message/${msgId}/promote-eval`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            category: 'presales_and_card',
+            expected_must_contain: mustStr.split(/[,，]/).map(s => s.trim()).filter(Boolean),
+            expected_must_not_contain: notStr.split(/[,，]/).map(s => s.trim()).filter(Boolean),
+            note: note.trim()
+          })
+        });
+        if (btn) {
+          const old = btn.textContent;
+          btn.textContent = '✅ 已入库';
+          setTimeout(() => { btn.textContent = old; }, 2000);
+        }
+      } catch (err) {
+        showError('沉淀评测用例失败：' + err.message);
+      }
+    }
+
+    // ---------------- 上门预约 / 定制报价工单 ----------------
+    let bookingsById = {};
+
+    function bookingStatusLabel(st) {
+      if (st === 'DRAFT') return '待确认报价';
+      if (st === 'CONFIRMED') return '已确认排期';
+      if (st === 'COMPLETED') return '已完成';
+      if (st === 'CANCELLED') return '已取消';
+      return st;
+    }
+
+    function renderBookings(bookings, force = false) {
+      const el = document.getElementById('bookingList');
+      if (!el) return;
+      const sig = JSON.stringify((bookings || []).map(b => [b.id, b.status, b.house_area, b.house_type, b.district, b.preferred_time, b.special_notes, b.staff_quote, b.updated_at]));
+      if (!force && lastRenderSig['bookings'] === sig) return;
+      lastRenderSig['bookings'] = sig;
+
+      bookingsById = {};
+      (bookings || []).forEach(b => { bookingsById[b.id] = b; });
+
+      if (!bookings || !bookings.length) {
+        el.innerHTML = '<div class="hint">暂无上门预约草稿（买家提到面积/别墅/区县/时间会自动生成）</div>';
+        return;
+      }
+      el.innerHTML = bookings.map(b => {
+        const safeBid = Number(b.id) || 0;
+        const who = b.buyer_remark ? `${b.buyer_remark} (${String(b.buyer_id).slice(0, 8)}…)` : b.buyer_id;
+        const details = [
+          b.district ? `区域：${b.district}` : '',
+          b.house_type ? `房型：${b.house_type}` : '',
+          b.house_area ? `面积：${b.house_area}` : '',
+          b.preferred_time ? `时间：${b.preferred_time}` : '',
+        ].filter(Boolean).join(' ｜ ');
+        const tagCls = b.status === 'DRAFT' ? 'WAITING_APPROVAL' : (b.status === 'CONFIRMED' ? 'AI_ACTIVE' : 'HUMAN_HANDOFF');
+        return `
+          <div class="booking-card ${b.status === 'DRAFT' ? 'draft' : ''}">
+            <div class="row" style="justify-content:space-between;margin-bottom:5px;">
+              <strong>预约 #${safeBid} · ${escapeHtml(b.service_type)}</strong>
+              <span class="tag ${tagCls}">${escapeHtml(bookingStatusLabel(b.status))}</span>
+            </div>
+            <div style="font-size:11.5px;color:#93c5fd;">客户：${escapeHtml(who)}</div>
+            ${details ? `<div style="margin-top:4px;">${escapeHtml(details)}</div>` : ''}
+            ${b.special_notes ? `<div style="font-size:11.5px;color:#fbbf24;margin-top:3px;">附加项：${escapeHtml(b.special_notes)}</div>` : ''}
+            ${b.staff_quote ? `<div style="font-size:12px;color:#34d399;margin-top:3px;">报价：${escapeHtml(b.staff_quote)} ${b.staff_note ? '· ' + escapeHtml(b.staff_note) : ''}</div>` : ''}
+            <div class="row" style="margin-top:7px;">
+              ${b.status === 'DRAFT' ? `<button class="btn ok" onclick="confirmBookingPrompt(${safeBid})">✅ 报价并确认通知</button>` : ''}
+              ${b.status === 'CONFIRMED' ? `<button class="btn primary" onclick="updateBookingStatus(${safeBid}, 'COMPLETED', false)">✔️ 标记完成</button>` : ''}
+              ${b.status !== 'CANCELLED' && b.status !== 'COMPLETED' ? `<button class="btn" onclick="updateBookingStatus(${safeBid}, 'CANCELLED', false)">取消</button>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function confirmBookingPrompt(bookingId) {
+      const b = bookingsById[bookingId] || {};
+      const quote = prompt('请输入人工核算报价（如 ¥1680，上门勘察后多退少补）：', b.staff_quote || '¥199 基础价（现场复核报价）');
+      if (quote === null) return;
+      const timeStr = prompt('请确认上门时间：', b.preferred_time || '待进一步确认');
+      if (timeStr === null) return;
+      const note = prompt('可选备注（如安排2名保洁师携带除胶工具）：', b.staff_note || '');
+      if (note === null) return;
+      const notify = confirm('是否立即将确认报价与排期发送给买家（并同步写入 AI 记忆）？');
+      try {
+        await apiFetch(`/api/staff/bookings/${bookingId}`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            status: 'CONFIRMED',
+            staff_quote: quote.trim(),
+            preferred_time: timeStr.trim(),
+            staff_note: note.trim(),
+            notify_buyer: notify
+          })
+        });
+        await refreshAll(true);
+      } catch (err) {
+        showError('确认预约失败：' + err.message);
+      }
+    }
+
+    async function updateBookingStatus(bookingId, status, notifyBuyer = false) {
+      try {
+        await apiFetch(`/api/staff/bookings/${bookingId}`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ status, notify_buyer: notifyBuyer })
+        });
+        await refreshAll(true);
+      } catch (err) {
+        showError('更新预约状态失败：' + err.message);
+      }
+    }
+
+    async function createManualBooking() {
+      const buyerId = selectedStaffBuyer || 'buyer_demo_001';
+      const area = prompt(`为客户「${buyerId}」新建预约单 - 房屋面积（如 约 120 ㎡）：`, '约 120 ㎡');
+      if (area === null) return;
+      const htype = prompt('房型（如 普通住宅 / 别墅 / 复式）：', '普通住宅');
+      if (htype === null) return;
+      const dist = prompt('所在区县（不填具体门牌号，如 朝阳区）：', '');
+      if (dist === null) return;
+      const prefTime = prompt('期望上门时间（如 周末上午）：', '周末上午');
+      if (prefTime === null) return;
+      try {
+        await apiFetch(`/api/staff/sessions/${encodeURIComponent(buyerId)}/bookings`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            service_type: '开荒保洁',
+            house_area: area.trim(),
+            house_type: htype.trim(),
+            district: dist.trim(),
+            preferred_time: prefTime.trim()
+          })
+        });
+        await refreshAll(true);
+      } catch (err) {
+        showError('新建预约单失败：' + err.message);
+      }
+    }
+
+    // ---------------- 在线知识库管理 ----------------
+    let kbDocsById = {};
+    let editingKbId = '';
+
+    async function loadKbDocs(force = false) {
+      try {
+        const res = await apiFetch('/api/staff/kb');
+        const data = await res.json();
+        document.getElementById('kbModeTag').textContent = data.rag_mode || 'bm25';
+        const q = data.embed_quota || {};
+        document.getElementById('kbQuotaTag').textContent = q.enabled
+          ? `Gemini 额度: ${q.calls_used}/${q.calls_limit} 次/日`
+          : '纯 BM25 本地模式';
+
+        kbDocsById = {};
+        (data.docs || []).forEach(d => { kbDocsById[d.id] = d; });
+
+        const el = document.getElementById('kbList');
+        if (!data.docs || !data.docs.length) {
+          el.innerHTML = '<div class="hint">知识库为空，请点击右上角「+ 新增条目」。</div>';
+          return;
+        }
+        el.innerHTML = data.docs.map(d => {
+          const tagsHtml = (d.tags || []).map(t => `<span class="pill-tag">${escapeHtml(t)}</span>`).join('');
+          return `
+            <div class="kb-item ${d.id === editingKbId ? 'active' : ''}">
+              <div class="row" style="justify-content:space-between;margin-bottom:5px;">
+                <strong>${escapeHtml(d.title)}</strong>
+                <span class="row" style="gap:5px;">
+                  <span class="tag perm">${escapeHtml(d.category || '通用')}</span>
+                  <button class="btn" style="padding:3px 8px;" data-doc-id="${escapeHtml(d.id)}" onclick="editKbDocEl(this)">编辑</button>
+                  <button class="btn danger" style="padding:3px 8px;" data-doc-id="${escapeHtml(d.id)}" onclick="deleteKbDocEl(this)">删除</button>
+                </span>
+              </div>
+              <div style="font-size:11px;color:#64748b;margin-bottom:4px;">ID: ${escapeHtml(d.id)}</div>
+              <div style="font-size:12.5px;color:#cbd5e1;line-height:1.5;">${escapeHtml(d.content)}</div>
+              <div style="margin-top:5px;">${tagsHtml}</div>
+            </div>
+          `;
+        }).join('');
+      } catch (err) {
+        showError('加载知识库失败：' + err.message);
+      }
+    }
+
+    function resetKbForm() {
+      editingKbId = '';
+      document.getElementById('kbFormTitle').textContent = '新增知识库条目';
+      document.getElementById('kbDocId').value = '';
+      document.getElementById('kbDocId').disabled = false;
+      document.getElementById('kbDocCategory').value = '服务说明';
+      document.getElementById('kbDocTitle').value = '';
+      document.getElementById('kbDocTags').value = '';
+      document.getElementById('kbDocContent').value = '';
+      document.getElementById('kbSaveHint').textContent = '';
+      loadKbDocs();
+    }
+
+    function editKbDocEl(btn) {
+      const id = btn && btn.dataset ? btn.dataset.docId : '';
+      const doc = kbDocsById[id];
+      if (!doc) return;
+      editingKbId = id;
+      document.getElementById('kbFormTitle').textContent = `编辑条目：${id}`;
+      document.getElementById('kbDocId').value = doc.id || '';
+      document.getElementById('kbDocId').disabled = true;
+      document.getElementById('kbDocCategory').value = doc.category || '';
+      document.getElementById('kbDocTitle').value = doc.title || '';
+      document.getElementById('kbDocTags').value = (doc.tags || []).join(', ');
+      document.getElementById('kbDocContent').value = doc.content || '';
+      document.getElementById('kbSaveHint').textContent = '';
+      loadKbDocs();
+    }
+
+    async function saveKbDoc() {
+      const btn = document.getElementById('kbSaveBtn');
+      const id = document.getElementById('kbDocId').value.trim();
+      const title = document.getElementById('kbDocTitle').value.trim();
+      const category = document.getElementById('kbDocCategory').value.trim() || '通用政策';
+      const tags = document.getElementById('kbDocTags').value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+      const content = document.getElementById('kbDocContent').value.trim();
+      if (!title || !content) {
+        showError('请填写知识库标题和正文内容');
+        return;
+      }
+      if (btn) btn.disabled = true;
+      try {
+        const res = await apiFetch('/api/staff/kb', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ id, title, category, tags, content })
+        });
+        const data = await res.json();
+        editingKbId = data.doc.id;
+        document.getElementById('kbDocId').value = data.doc.id;
+        document.getElementById('kbDocId').disabled = true;
+        const sync = data.sync || {};
+        const syncMsg = sync.enabled
+          ? (sync.quota_exceeded ? '已保存（Gemini 配额已满，自动降级 BM25）' : `已保存，增量同步 ${sync.synced} 条向量`)
+          : '已保存（本地 BM25 实时生效）';
+        document.getElementById('kbSaveHint').textContent = '✅ ' + syncMsg;
+        await loadKbDocs(true);
+      } catch (err) {
+        showError('保存知识库失败：' + err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function deleteKbDocEl(btn) {
+      const id = btn && btn.dataset ? btn.dataset.docId : '';
+      if (!id || !confirm(`确定删除知识库条目「${id}」吗？`)) return;
+      try {
+        await apiFetch('/api/staff/kb/' + encodeURIComponent(id), { method: 'DELETE' });
+        if (editingKbId === id) resetKbForm();
+        else await loadKbDocs(true);
+      } catch (err) {
+        showError('删除知识库条目失败：' + err.message);
+      }
+    }
+
+    async function runKbSearchTest() {
+      const q = document.getElementById('kbTestQuery').value.trim();
+      const btn = document.getElementById('kbTestBtn');
+      const box = document.getElementById('kbTestResults');
+      if (!q) return;
+      if (btn) btn.disabled = true;
+      try {
+        const res = await apiFetch('/api/staff/kb/test', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ query: q, top_k: 3 })
+        });
+        const data = await res.json();
+        const hits = data.hits || [];
+        if (!hits.length) {
+          box.innerHTML = '<div class="hint">未召回匹配条目。</div>';
+          return;
+        }
+        box.innerHTML = `<div class="hint">检索模式：<strong>${escapeHtml(data.rag_mode)}</strong> ｜ 耗时：<strong>${escapeHtml(data.latency_ms)}ms</strong></div>` +
+          hits.map((h, idx) => `
+            <div class="kb-item">
+              <div class="row" style="justify-content:space-between;">
+                <strong>#${idx + 1} ${escapeHtml(h.title)}</strong>
+                <span class="tag AI_ACTIVE">${escapeHtml(h.retrieval)} · score=${escapeHtml(h.score)}</span>
+              </div>
+              <div style="font-size:12px;color:#cbd5e1;margin-top:4px;">${escapeHtml(h.content)}</div>
+            </div>
+          `).join('');
+        await loadKbDocs();
+      } catch (err) {
+        showError('检索试测失败：' + err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    // ---------------- 运营数据看板 & 手机提醒 & Eval 飞轮 ----------------
+    async function loadAnalytics(force = false) {
+      try {
+        const [anaRes, bcRes] = await Promise.all([
+          apiFetch('/api/staff/analytics?days=7'),
+          apiFetch('/api/staff/eval/badcases')
+        ]);
+        const data = await anaRes.json();
+        const bcData = await bcRes.json();
+        const a = data.analytics || {};
+        const s = a.sessions || {};
+        const lat = a.latency || {};
+        const msgs = a.messages || {};
+        const bks = a.bookings || {};
+        const eq = data.embed_quota || {};
+
+        document.getElementById('analyticsKpiGrid').innerHTML = `
+          <div class="kpi-card">
+            <div class="kpi-label">AI 独立解决率</div>
+            <div class="kpi-value" style="color:#34d399;">${escapeHtml(s.ai_resolved_rate ?? 0)}%</div>
+            <div class="kpi-sub">独立解决 ${s.ai_resolved_sessions || 0} / 总会话 ${s.total || 0}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">当前转人工占比</div>
+            <div class="kpi-value" style="color:#fca5a5;">${escapeHtml(s.handoff_rate ?? 0)}%</div>
+            <div class="kpi-sub">人工接管 ${s.human_handoff || 0} ｜ 待审批 ${s.waiting_approval || 0}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">AI 响应延迟 P50 / P95</div>
+            <div class="kpi-value" style="font-size:20px;">${escapeHtml(lat.p50_ms || 0)} / ${escapeHtml(lat.p95_ms || 0)} ms</div>
+            <div class="kpi-sub">平均 ${escapeHtml(lat.avg_ms || 0)}ms（样本 ${lat.samples || 0}）</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">累计对话消息</div>
+            <div class="kpi-value">${escapeHtml(msgs.total || 0)}</div>
+            <div class="kpi-sub">买家 ${msgs.buyer || 0} · AI ${msgs.ai || 0} · 人工 ${msgs.human_staff || 0}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">上门预约工单</div>
+            <div class="kpi-value" style="color:#38bdf8;">${escapeHtml((bks.DRAFT || 0) + (bks.CONFIRMED || 0))}</div>
+            <div class="kpi-sub">待确认 ${bks.DRAFT || 0} ｜ 已排期 ${bks.CONFIRMED || 0} ｜ 已完成 ${bks.COMPLETED || 0}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Gemini 嵌入免费额度</div>
+            <div class="kpi-value" style="font-size:20px;">${eq.enabled ? `${eq.calls_used}/${eq.calls_limit}` : 'BM25'}</div>
+            <div class="kpi-sub">${eq.enabled ? `今日字符 ${eq.chars_used}/${eq.chars_limit}` : '未配置 GEMINI_API_KEY'}</div>
+          </div>
+        `;
+
+        const series = a.daily_usage_series || [];
+        const maxTok = Math.max(1, ...series.map(x => Number(x.total_tokens) || 0));
+        document.getElementById('analyticsTokenChart').innerHTML = series.length
+          ? series.map(x => {
+              const pct = Math.min(100, Math.round(((Number(x.total_tokens) || 0) / maxTok) * 100));
+              return `
+                <div class="bar-row">
+                  <span class="bar-label">${escapeHtml(x.day)}</span>
+                  <div class="bar-track"><div class="bar-fill" style="width:${pct}%;"></div></div>
+                  <span class="bar-val">${Number(x.total_tokens || 0).toLocaleString()} tok</span>
+                </div>
+              `;
+            }).join('')
+          : '<div class="hint">暂无每日 Token 记录</div>';
+
+        const tools = a.tools_top || [];
+        const maxCalls = Math.max(1, ...tools.map(t => Number(t.calls) || 0));
+        document.getElementById('analyticsToolsChart').innerHTML = tools.length
+          ? tools.map(t => {
+              const pct = Math.min(100, Math.round(((Number(t.calls) || 0) / maxCalls) * 100));
+              return `
+                <div class="bar-row">
+                  <span class="bar-label" title="${escapeHtml(t.tool)}">${escapeHtml(t.tool)}</span>
+                  <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:linear-gradient(90deg,#7c3aed,#c084fc);"></div></div>
+                  <span class="bar-val">${t.calls}次 · ${t.avg_ms}ms</span>
+                </div>
+              `;
+            }).join('')
+          : '<div class="hint">暂无工具调用统计</div>';
+
+        const nt = data.notify || {};
+        document.getElementById('notifyStatusBox').innerHTML = `
+          本机 macOS 强提醒：<strong>${nt.local_os_notify ? '✅ 已启用' : '关闭'}</strong> ｜
+          手机端 Webhook：<strong>${nt.webhook_configured ? `✅ 已接入 (${escapeHtml(nt.webhook_channel)} · ${escapeHtml(nt.webhook_host)})` : '⚠️ 未配置'}</strong>
+        `;
+
+        const ef = data.eval_flywheel || {};
+        const le = ef.latest_offline_eval;
+        document.getElementById('evalBaselineTag').textContent = le
+          ? `基准 ${le.passed_cases}/${le.total_cases} (${le.pass_rate_pct}%)`
+          : '尚未运行离线基准';
+
+        const bcs = bcData.badcases || [];
+        document.getElementById('badcaseList').innerHTML = bcs.length
+          ? bcs.map(c => `
+              <div class="mem-item">
+                <div style="min-width:0;flex:1;">
+                  <strong>${escapeHtml(c.id)}</strong>：${escapeHtml(c.input)}
+                  <div style="font-size:11px;color:#64748b;">${escapeHtml(c.note || '无备注')} · ${escapeHtml(c.created_at || '')}</div>
+                </div>
+                <button class="btn danger" style="padding:3px 7px;" data-case-id="${escapeHtml(c.id)}" onclick="deleteBadcaseEl(this)">删除</button>
+              </div>
+            `).join('')
+          : '<div class="hint">暂无从线上沉淀的 Badcase 用例。</div>';
+      } catch (err) {
+        showError('加载运营数据看板失败：' + err.message);
+      }
+    }
+
+    async function triggerNotifyTest() {
+      const btn = document.getElementById('notifyTestBtn');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await apiFetch('/api/staff/notify/test', { method: 'POST' });
+        const data = await res.json();
+        const msg = data.webhook_configured
+          ? (data.webhook_ok ? `本机与手机 Webhook (${data.webhook_channel}) 测试发送成功！` : `本机已响铃，但 Webhook 发送失败：${data.webhook_error || data.webhook_status_code}`)
+          : '已触发本机提醒测试（当前未配置 ALERT_WEBHOOK_URL，填入飞书/企微/钉钉/Server酱即可推手机）。';
+        alert(msg);
+      } catch (err) {
+        showError('测试提醒发送失败：' + err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function deleteBadcaseEl(btn) {
+      const cid = btn && btn.dataset ? btn.dataset.caseId : '';
+      if (!cid || !confirm(`确定删除沉淀用例「${cid}」吗？`)) return;
+      try {
+        await apiFetch('/api/staff/eval/badcases/' + encodeURIComponent(cid), { method: 'DELETE' });
+        await loadAnalytics(true);
+      } catch (err) {
+        showError('删除评测用例失败：' + err.message);
+      }
+    }
+
     async function loadEvents(force = false) {
       const res = await apiFetch('/api/events');
       const data = await res.json();
@@ -911,7 +1504,9 @@
       if (isRefreshing && !force) return;
       isRefreshing = true;
       try {
-        await Promise.all([loadBuyerMessages(force), loadStaffOverview(force), loadEvents(force)]);
+        const jobs = [loadBuyerMessages(force), loadStaffOverview(force), loadEvents(force)];
+        if (currentTab === 'analytics') jobs.push(loadAnalytics(force));
+        await Promise.all(jobs);
       } catch {}
       finally {
         isRefreshing = false;

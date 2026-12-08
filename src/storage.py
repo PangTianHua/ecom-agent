@@ -104,6 +104,24 @@ class Storage:
                     requests INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS service_bookings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    buyer_id TEXT NOT NULL,
+                    service_type TEXT NOT NULL DEFAULT '开荒保洁',
+                    house_area TEXT DEFAULT '',
+                    house_type TEXT DEFAULT '',
+                    district TEXT DEFAULT '',
+                    preferred_time TEXT DEFAULT '',
+                    special_notes TEXT DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'DRAFT',
+                    staff_quote TEXT DEFAULT '',
+                    staff_note TEXT DEFAULT '',
+                    source_msg_id INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_bookings_buyer_status ON service_bookings(buyer_id, status, id);
                 """
             )
             # 兼容已有老库：无损增量迁移新增列
@@ -543,3 +561,311 @@ class Storage:
             item["detail"] = json.loads(item.pop("detail_json"))
             out.append(item)
         return out
+
+    # ---------------- 结构化上门预约 / 定制报价工单 ----------------
+
+    def get_active_draft_booking(self, buyer_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM service_bookings WHERE buyer_id = ? AND status = 'DRAFT' ORDER BY id DESC LIMIT 1",
+                (buyer_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def upsert_booking_draft(
+        self,
+        buyer_id: str,
+        fields: dict[str, Any],
+        *,
+        source_msg_id: int = 0,
+    ) -> dict[str, Any]:
+        """将多轮对话中抽取的客观服务需求自动增量合并进买家的待确认预约草稿单"""
+        ts = now_iso()
+        with self._conn() as conn:
+            existing = conn.execute(
+                "SELECT * FROM service_bookings WHERE buyer_id = ? AND status = 'DRAFT' ORDER BY id DESC LIMIT 1",
+                (buyer_id,),
+            ).fetchone()
+            if existing:
+                cur = dict(existing)
+                merged_notes_parts: list[str] = []
+                for raw in (cur.get("special_notes") or "", str(fields.get("special_notes") or "")):
+                    for tok in raw.split("、"):
+                        t = tok.strip()
+                        if t and t not in merged_notes_parts:
+                            merged_notes_parts.append(t)
+                new_vals = {
+                    "service_type": str(fields.get("service_type") or cur["service_type"] or "开荒保洁")[:40],
+                    "house_area": str(fields.get("house_area") or cur["house_area"] or "")[:32],
+                    "house_type": str(fields.get("house_type") or cur["house_type"] or "")[:32],
+                    "district": str(fields.get("district") or cur["district"] or "")[:32],
+                    "preferred_time": str(fields.get("preferred_time") or cur["preferred_time"] or "")[:40],
+                    "special_notes": "、".join(merged_notes_parts)[:160],
+                    "source_msg_id": int(source_msg_id or cur.get("source_msg_id") or 0),
+                }
+                conn.execute(
+                    """
+                    UPDATE service_bookings
+                    SET service_type = ?, house_area = ?, house_type = ?, district = ?,
+                        preferred_time = ?, special_notes = ?, source_msg_id = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_vals["service_type"],
+                        new_vals["house_area"],
+                        new_vals["house_type"],
+                        new_vals["district"],
+                        new_vals["preferred_time"],
+                        new_vals["special_notes"],
+                        new_vals["source_msg_id"],
+                        ts,
+                        cur["id"],
+                    ),
+                )
+                row = conn.execute("SELECT * FROM service_bookings WHERE id = ?", (cur["id"],)).fetchone()
+                return dict(row)
+
+            cur_ins = conn.execute(
+                """
+                INSERT INTO service_bookings (
+                    buyer_id, service_type, house_area, house_type, district,
+                    preferred_time, special_notes, status, staff_quote, staff_note,
+                    source_msg_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'DRAFT', '', '', ?, ?, ?)
+                """,
+                (
+                    buyer_id,
+                    str(fields.get("service_type") or "开荒保洁")[:40],
+                    str(fields.get("house_area") or "")[:32],
+                    str(fields.get("house_type") or "")[:32],
+                    str(fields.get("district") or "")[:32],
+                    str(fields.get("preferred_time") or "")[:40],
+                    str(fields.get("special_notes") or "")[:160],
+                    int(source_msg_id or 0),
+                    ts,
+                    ts,
+                ),
+            )
+            row = conn.execute("SELECT * FROM service_bookings WHERE id = ?", (cur_ins.lastrowid,)).fetchone()
+            return dict(row)
+
+    def get_booking(self, booking_id: int) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT b.*, COALESCE(s.remark, '') AS buyer_remark
+                FROM service_bookings b
+                LEFT JOIN sessions s ON s.buyer_id = b.buyer_id
+                WHERE b.id = ?
+                """,
+                (booking_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_bookings(
+        self,
+        *,
+        status: str | None = None,
+        buyer_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("b.status = ?")
+            params.append(status)
+        if buyer_id:
+            clauses.append("b.buyer_id = ?")
+            params.append(buyer_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT b.*, COALESCE(s.remark, '') AS buyer_remark
+                FROM service_bookings b
+                LEFT JOIN sessions s ON s.buyer_id = b.buyer_id
+                {where}
+                ORDER BY CASE WHEN b.status = 'DRAFT' THEN 0 WHEN b.status = 'CONFIRMED' THEN 1 ELSE 2 END, b.updated_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_booking(
+        self,
+        booking_id: int,
+        *,
+        status: str | None = None,
+        service_type: str | None = None,
+        house_area: str | None = None,
+        house_type: str | None = None,
+        district: str | None = None,
+        preferred_time: str | None = None,
+        special_notes: str | None = None,
+        staff_quote: str | None = None,
+        staff_note: str | None = None,
+    ) -> dict[str, Any] | None:
+        allowed_status = {"DRAFT", "CONFIRMED", "COMPLETED", "CANCELLED"}
+        updates: list[str] = []
+        params: list[Any] = []
+        mapping = {
+            "service_type": (service_type, 40),
+            "house_area": (house_area, 32),
+            "house_type": (house_type, 32),
+            "district": (district, 32),
+            "preferred_time": (preferred_time, 40),
+            "special_notes": (special_notes, 160),
+            "staff_quote": (staff_quote, 64),
+            "staff_note": (staff_note, 200),
+        }
+        if status is not None:
+            st_upper = status.strip().upper()
+            if st_upper not in allowed_status:
+                raise ValueError(f"非法预约单状态: {status}")
+            updates.append("status = ?")
+            params.append(st_upper)
+        for col, (val, max_len) in mapping.items():
+            if val is not None:
+                updates.append(f"{col} = ?")
+                params.append(str(val).strip()[:max_len])
+        if not updates:
+            return self.get_booking(booking_id)
+        updates.append("updated_at = ?")
+        params.append(now_iso())
+        params.append(booking_id)
+        with self._conn() as conn:
+            cur = conn.execute(f"UPDATE service_bookings SET {', '.join(updates)} WHERE id = ?", tuple(params))
+            if cur.rowcount == 0:
+                return None
+        return self.get_booking(booking_id)
+
+    # ---------------- 运营数据看板统计 ----------------
+
+    def get_analytics_summary(self, days: int = 7) -> dict[str, Any]:
+        with self._conn() as conn:
+            session_rows = conn.execute("SELECT buyer_id, state, handoff_reason FROM sessions").fetchall()
+            msg_rows = conn.execute(
+                "SELECT buyer_id, role, latency_ms, tool_calls_json FROM messages"
+            ).fetchall()
+            usage_rows = conn.execute(
+                "SELECT day, prompt_tokens, completion_tokens, total_tokens, requests FROM daily_usage ORDER BY day DESC LIMIT ?",
+                (max(1, min(days, 30)),),
+            ).fetchall()
+            approval_rows = conn.execute("SELECT status, COUNT(*) AS cnt FROM approvals GROUP BY status").fetchall()
+            booking_rows = conn.execute("SELECT status, COUNT(*) AS cnt FROM service_bookings GROUP BY status").fetchall()
+
+        total_sessions = len(session_rows)
+        state_counts = {STATE_AI_ACTIVE: 0, STATE_HUMAN_HANDOFF: 0, STATE_WAITING_APPROVAL: 0}
+        handoff_reason_counts: dict[str, int] = {}
+        for s in session_rows:
+            st = s["state"]
+            state_counts[st] = state_counts.get(st, 0) + 1
+            if st == STATE_HUMAN_HANDOFF and s["handoff_reason"]:
+                r_key = str(s["handoff_reason"])[:40]
+                handoff_reason_counts[r_key] = handoff_reason_counts.get(r_key, 0) + 1
+
+        msg_counts = {"buyer": 0, "ai": 0, "human_staff": 0}
+        buyers_with_ai: set[str] = set()
+        buyers_with_staff: set[str] = set()
+        latencies: list[float] = []
+        tool_stats: dict[str, dict[str, Any]] = {}
+
+        for m in msg_rows:
+            role = m["role"]
+            msg_counts[role] = msg_counts.get(role, 0) + 1
+            if role == "ai":
+                buyers_with_ai.add(m["buyer_id"])
+                lat = float(m["latency_ms"] or 0.0)
+                if lat > 0:
+                    latencies.append(lat)
+                try:
+                    tcs = json.loads(m["tool_calls_json"] or "[]")
+                except Exception:
+                    tcs = []
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    tname = str(tc.get("tool") or "unknown")
+                    entry = tool_stats.setdefault(tname, {"tool": tname, "calls": 0, "total_ms": 0.0, "errors": 0})
+                    entry["calls"] += 1
+                    entry["total_ms"] += float(tc.get("duration_ms") or 0.0)
+                    if str(tc.get("status") or "ok") != "ok":
+                        entry["errors"] += 1
+            elif role == "human_staff":
+                buyers_with_staff.add(m["buyer_id"])
+
+        # AI 独立解决率：有 AI 参与回复且既未处于人工接管也未由人工补发的会话占比
+        handed_buyers = {s["buyer_id"] for s in session_rows if s["state"] == STATE_HUMAN_HANDOFF} | buyers_with_staff
+        ai_resolved_sessions = len(buyers_with_ai - handed_buyers)
+        denom = max(total_sessions, 1)
+        ai_resolved_rate = round(ai_resolved_sessions / denom * 100, 1) if total_sessions else 0.0
+        handoff_rate = round(state_counts[STATE_HUMAN_HANDOFF] / denom * 100, 1) if total_sessions else 0.0
+
+        latencies.sort()
+        if latencies:
+            p50 = round(latencies[int((len(latencies) - 1) * 0.5)], 1)
+            p95 = round(latencies[int((len(latencies) - 1) * 0.95)], 1)
+            avg_ms = round(sum(latencies) / len(latencies), 1)
+        else:
+            p50 = p95 = avg_ms = 0.0
+
+        tools_top = sorted(
+            [
+                {
+                    "tool": v["tool"],
+                    "calls": v["calls"],
+                    "avg_ms": round(v["total_ms"] / max(v["calls"], 1), 1),
+                    "errors": v["errors"],
+                }
+                for v in tool_stats.values()
+            ],
+            key=lambda x: x["calls"],
+            reverse=True,
+        )[:10]
+
+        daily_series = [dict(r) for r in reversed(usage_rows)]
+        approvals_map = {r["status"]: r["cnt"] for r in approval_rows}
+        bookings_map = {r["status"]: r["cnt"] for r in booking_rows}
+
+        return {
+            "sessions": {
+                "total": total_sessions,
+                "ai_active": state_counts[STATE_AI_ACTIVE],
+                "human_handoff": state_counts[STATE_HUMAN_HANDOFF],
+                "waiting_approval": state_counts[STATE_WAITING_APPROVAL],
+                "ai_resolved_sessions": ai_resolved_sessions,
+                "ai_resolved_rate": ai_resolved_rate,
+                "handoff_rate": handoff_rate,
+            },
+            "messages": {
+                "total": sum(msg_counts.values()),
+                **msg_counts,
+            },
+            "latency": {
+                "samples": len(latencies),
+                "avg_ms": avg_ms,
+                "p50_ms": p50,
+                "p95_ms": p95,
+            },
+            "tools_top": tools_top,
+            "handoff_reasons": [
+                {"reason": k, "count": v}
+                for k, v in sorted(handoff_reason_counts.items(), key=lambda x: x[1], reverse=True)[:8]
+            ],
+            "daily_usage_series": daily_series,
+            "approvals": {
+                "PENDING": approvals_map.get("PENDING", 0),
+                "APPROVED": approvals_map.get("APPROVED", 0),
+                "REJECTED": approvals_map.get("REJECTED", 0),
+                "ESCALATED": approvals_map.get("ESCALATED", 0),
+                "FAILED": approvals_map.get("FAILED", 0),
+            },
+            "bookings": {
+                "DRAFT": bookings_map.get("DRAFT", 0),
+                "CONFIRMED": bookings_map.get("CONFIRMED", 0),
+                "COMPLETED": bookings_map.get("COMPLETED", 0),
+                "CANCELLED": bookings_map.get("CANCELLED", 0),
+            },
+        }

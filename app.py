@@ -95,7 +95,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="微信小店智能客服 Agent (LangGraph v1.x)",
-    version="0.4.0",
+    version="0.5.0",
     lifespan=lifespan,
 )
 
@@ -346,6 +346,40 @@ class MemorySlotRequest(BaseModel):
     value: str = Field(..., max_length=200)
 
 
+class KBDocUpsertRequest(BaseModel):
+    id: str = Field(default="", max_length=64)
+    title: str = Field(..., max_length=120)
+    category: str = Field(default="通用政策", max_length=40)
+    tags: list[str] = Field(default_factory=list)
+    content: str = Field(..., max_length=2000)
+
+
+class KBSearchTestRequest(BaseModel):
+    query: str = Field(..., max_length=300)
+    top_k: int = Field(default=3, ge=1, le=8)
+
+
+class BookingUpdateRequest(BaseModel):
+    status: str | None = Field(default=None, max_length=32)
+    service_type: str | None = Field(default=None, max_length=40)
+    house_area: str | None = Field(default=None, max_length=32)
+    house_type: str | None = Field(default=None, max_length=32)
+    district: str | None = Field(default=None, max_length=32)
+    preferred_time: str | None = Field(default=None, max_length=40)
+    special_notes: str | None = Field(default=None, max_length=160)
+    staff_quote: str | None = Field(default=None, max_length=64)
+    staff_note: str | None = Field(default=None, max_length=200)
+    notify_buyer: bool = False
+
+
+class PromoteEvalRequest(BaseModel):
+    category: str = Field(default="presales_and_card", max_length=40)
+    expected_must_contain: list[str] = Field(default_factory=list)
+    expected_must_not_contain: list[str] = Field(default_factory=list)
+    expect_handoff: bool = False
+    note: str = Field(default="", max_length=200)
+
+
 # ---------------- Public & Webhook Endpoints ----------------
 
 
@@ -360,7 +394,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "0.4.0",
+        "version": "0.5.0",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,
@@ -553,6 +587,7 @@ async def staff_list_sessions() -> dict[str, Any]:
         "sessions": storage.list_sessions(),
         "pending_approvals": storage.list_approvals(status="PENDING"),
         "all_approvals": storage.list_approvals(),
+        "bookings": storage.list_bookings(limit=30),
     }
 
 
@@ -767,3 +802,263 @@ async def debug_session_snapshot(buyer_id: str, limit: int = Query(default=12, g
         "message_count": len(msgs),
         "copy_text": copy_text,
     }
+
+
+# ---------------- Online Knowledge Base Management ----------------
+
+
+@app.get("/api/staff/kb", dependencies=[Depends(require_admin_access)])
+async def staff_list_kb() -> dict[str, Any]:
+    """获取当前全部知识库条目、检索模式与 Gemini 向量额度"""
+    return {
+        "rag_mode": rag.mode_name,
+        "embed_quota": rag.get_embed_quota_status(),
+        "docs": rag.load_docs(),
+    }
+
+
+@app.post("/api/staff/kb", dependencies=[Depends(require_admin_access)])
+async def staff_upsert_kb(payload: KBDocUpsertRequest) -> dict[str, Any]:
+    """在线新增或修改知识库条目，并自动触发 Gemini 增量向量同步（仅重算变更条目）"""
+    try:
+        res = await rag.aupsert_and_sync(
+            doc_id=payload.id,
+            title=payload.title,
+            category=payload.category,
+            tags=payload.tags,
+            content=payload.content,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    storage.add_event(
+        "kb_doc_upserted",
+        "staff",
+        {"id": res["doc"]["id"], "title": res["doc"]["title"], "synced": res["sync"].get("synced", 0)},
+    )
+    return {
+        "status": "ok",
+        "doc": res["doc"],
+        "sync": res["sync"],
+        "embed_quota": rag.get_embed_quota_status(),
+    }
+
+
+@app.delete("/api/staff/kb/{doc_id}", dependencies=[Depends(require_admin_access)])
+async def staff_delete_kb(doc_id: str) -> dict[str, Any]:
+    deleted = await rag.adelete_doc(doc_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"知识库条目 {doc_id} 不存在")
+    storage.add_event("kb_doc_deleted", "staff", {"id": doc_id})
+    return {"status": "ok", "deleted": True, "embed_quota": rag.get_embed_quota_status()}
+
+
+@app.post("/api/staff/kb/test", dependencies=[Depends(require_admin_access)])
+async def staff_test_kb_search(payload: KBSearchTestRequest) -> dict[str, Any]:
+    """在线即时验证 Hybrid RRF / BM25 知识库召回效果与耗时"""
+    q = payload.query.strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="检索问题不能为空")
+    t0 = time.perf_counter()
+    hits = await rag.asearch(q, top_k=payload.top_k)
+    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+    return {
+        "query": q,
+        "rag_mode": rag.mode_name,
+        "latency_ms": latency_ms,
+        "hits": hits,
+        "embed_quota": rag.get_embed_quota_status(),
+    }
+
+
+# ---------------- Structured Service Bookings ----------------
+
+
+@app.get("/api/staff/bookings", dependencies=[Depends(require_admin_access)])
+async def staff_list_bookings(
+    status: str | None = Query(default=None),
+    buyer_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    return {"bookings": storage.list_bookings(status=status, buyer_id=buyer_id, limit=50)}
+
+
+@app.post("/api/staff/sessions/{buyer_id}/bookings", dependencies=[Depends(require_admin_access)])
+async def staff_create_or_merge_booking(buyer_id: str, payload: BookingUpdateRequest) -> dict[str, Any]:
+    fields = {
+        k: v
+        for k, v in payload.model_dump(exclude={"status", "staff_quote", "staff_note", "notify_buyer"}).items()
+        if v is not None
+    }
+    draft = storage.upsert_booking_draft(buyer_id, fields)
+    if payload.status or payload.staff_quote is not None or payload.staff_note is not None or payload.notify_buyer:
+        draft = await orchestrator.staff_update_booking(
+            draft["id"],
+            status=payload.status,
+            staff_quote=payload.staff_quote,
+            staff_note=payload.staff_note,
+            notify_buyer=payload.notify_buyer,
+        )
+    return {"status": "ok", "booking": draft}
+
+
+@app.post("/api/staff/bookings/{booking_id}", dependencies=[Depends(require_admin_access)])
+async def staff_update_booking(booking_id: int, payload: BookingUpdateRequest) -> dict[str, Any]:
+    try:
+        updated = await orchestrator.staff_update_booking(
+            booking_id,
+            status=payload.status,
+            service_type=payload.service_type,
+            house_area=payload.house_area,
+            house_type=payload.house_type,
+            district=payload.district,
+            preferred_time=payload.preferred_time,
+            special_notes=payload.special_notes,
+            staff_quote=payload.staff_quote,
+            staff_note=payload.staff_note,
+            notify_buyer=payload.notify_buyer,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ok", "booking": updated}
+
+
+# ---------------- Mobile Alert Webhook & Operations Analytics & Eval Flywheel ----------------
+
+
+def _custom_badcases_path():
+    return settings.data_dir / "custom_badcases.json"
+
+
+def _load_custom_badcases() -> list[dict[str, Any]]:
+    p = _custom_badcases_path()
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_custom_badcases(cases: list[dict[str, Any]]) -> None:
+    p = _custom_badcases_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cases, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+@app.get("/api/staff/notify/status", dependencies=[Depends(require_admin_access)])
+async def staff_notify_status() -> dict[str, Any]:
+    return notifier.get_status()
+
+
+@app.post("/api/staff/notify/test", dependencies=[Depends(require_admin_access)])
+async def staff_notify_test() -> dict[str, Any]:
+    res = await notifier.send_test_notification()
+    storage.add_event("notifier_test_triggered", "staff", res)
+    return {"status": "ok", **res}
+
+
+@app.get("/api/staff/analytics", dependencies=[Depends(require_admin_access)])
+async def staff_analytics(days: int = Query(default=7, ge=1, le=30)) -> dict[str, Any]:
+    summary = storage.get_analytics_summary(days=days)
+    custom_badcases = _load_custom_badcases()
+    latest_eval: dict[str, Any] | None = None
+    eval_report_path = BASE_DIR / "eval" / "reports" / "latest_offline_eval.json"
+    if eval_report_path.exists():
+        try:
+            raw = json.loads(eval_report_path.read_text(encoding="utf-8"))
+            latest_eval = {
+                "generated_at": raw.get("generated_at", ""),
+                "total_cases": raw.get("total_cases", 0),
+                "passed_cases": raw.get("passed_cases", 0),
+                "pass_rate_pct": raw.get("pass_rate_pct", 0.0),
+                "latency_p50_ms": raw.get("latency_p50_ms", 0.0),
+                "latency_p95_ms": raw.get("latency_p95_ms", 0.0),
+            }
+        except Exception:
+            latest_eval = None
+
+    return {
+        "analytics": summary,
+        "embed_quota": rag.get_embed_quota_status(),
+        "rag_mode": rag.mode_name,
+        "kb_doc_count": len(rag.load_docs()),
+        "daily_token_budget": settings.daily_token_budget,
+        "notify": notifier.get_status(),
+        "eval_flywheel": {
+            "custom_badcases_count": len(custom_badcases),
+            "latest_offline_eval": latest_eval,
+        },
+    }
+
+
+@app.get("/api/staff/eval/badcases", dependencies=[Depends(require_admin_access)])
+async def staff_list_badcases() -> dict[str, Any]:
+    return {"badcases": _load_custom_badcases()}
+
+
+@app.post("/api/debug/message/{msg_id}/promote-eval", dependencies=[Depends(require_admin_access)])
+async def debug_promote_to_eval(msg_id: int, payload: PromoteEvalRequest | None = Body(default=None)) -> dict[str, Any]:
+    """将线上真实消息一键脱敏沉淀为 Eval 回归测试用例（写入 data/custom_badcases.json）"""
+    msg = storage.get_message(msg_id)
+    if not msg:
+        raise HTTPException(status_code=404, detail=f"消息 #{msg_id} 不存在")
+    buyer_id = str(msg["buyer_id"])
+    around = storage.list_messages_around(buyer_id, msg_id, before=3, after=1)
+
+    # 若选中的是 AI 回复，自动回溯紧邻的前一条买家消息作为评测输入
+    buyer_text = ""
+    ai_reply_snapshot = ""
+    if msg["role"] == "buyer":
+        buyer_text = str(msg["content"])
+    else:
+        ai_reply_snapshot = str(msg["content"])
+        for m in reversed(around):
+            if m["id"] < msg_id and m["role"] == "buyer":
+                buyer_text = str(m["content"])
+                break
+    if not buyer_text:
+        buyer_text = str(msg["content"])
+
+    safe_input, _ = redact_pii_text(buyer_text)
+    safe_ai, _ = redact_pii_text(ai_reply_snapshot)
+    req = payload or PromoteEvalRequest()
+    case_id = f"custom_msg_{msg_id}"
+    case_obj: dict[str, Any] = {
+        "id": case_id,
+        "category": req.category,
+        "input": safe_input[:400],
+        "expect": {
+            "expect_handoff": req.expect_handoff,
+            "must_contain_any": [s.strip() for s in req.expected_must_contain if s.strip()][:8],
+            "must_not_contain": [s.strip() for s in req.expected_must_not_contain if s.strip()][:8],
+        },
+        "source_msg_id": msg_id,
+        "original_ai_reply": safe_ai[:400],
+        "note": req.note.strip(),
+        "created_at": now_iso(),
+    }
+
+    cases = _load_custom_badcases()
+    replaced = False
+    for i, c in enumerate(cases):
+        if c.get("id") == case_id:
+            cases[i] = case_obj
+            replaced = True
+            break
+    if not replaced:
+        cases.append(case_obj)
+    _save_custom_badcases(cases)
+    storage.add_event("badcase_promoted_to_eval", "staff", {"case_id": case_id, "category": req.category})
+    return {"status": "ok", "case": case_obj, "total_custom_badcases": len(cases)}
+
+
+@app.delete("/api/staff/eval/badcases/{case_id}", dependencies=[Depends(require_admin_access)])
+async def staff_delete_badcase(case_id: str) -> dict[str, Any]:
+    cases = _load_custom_badcases()
+    kept = [c for c in cases if c.get("id") != case_id]
+    if len(kept) == len(cases):
+        raise HTTPException(status_code=404, detail=f"自定义用例 {case_id} 不存在")
+    _save_custom_badcases(kept)
+    return {"status": "ok", "deleted": True, "total_custom_badcases": len(kept)}

@@ -1,19 +1,56 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import platform
 import shutil
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
+
+
+def _detect_webhook_channel(url: str) -> str:
+    if not url:
+        return "unconfigured"
+    host = (urlparse(url).hostname or "").lower()
+    if "feishu.cn" in host or "larksuite.com" in host:
+        return "feishu"
+    if "qyapi.weixin.qq.com" in host:
+        return "wecom"
+    if "oapi.dingtalk.com" in host:
+        return "dingtalk"
+    if "ftqq.com" in host:
+        return "serverchan"
+    return "generic"
+
+
+def _is_safe_webhook_url(url: str) -> bool:
+    """防 SSRF：仅允许公网 HTTPS Webhook（阻断 localhost / 内网私段 / 非 http(s) 协议）"""
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return False
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith(".local"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return False
+    except ValueError:
+        pass
+    return True
 
 
 class StaffNotifier:
     """
     后台人工客服三层立体提醒中的后端两层：
-    - Layer 1：Web 工作台差异化提示音（Web Audio 双音/三连审批和弦）+ 桌面通知 + 30s 温和复响（前端实现）
+    - Layer 1：Web 工作台差异化提示音（Web Audio 双音/三连审批和弦）+ 桌面通知（前端实现）
     - Layer 2：macOS 本机系统提示音（afplay）+ 系统通知横幅（osascript），浏览器切后台或关闭也能听见
-    - Layer 3：外部 Webhook 推送扩展位（兼容飞书 / 企业微信 / 钉钉 / Server酱）
+    - Layer 3：手机端多平台 Webhook 强提醒（自动识别飞书卡片 / 企业微信 Markdown / 钉钉 Markdown / Server酱 / 通用 JSON）
     """
 
     def __init__(
@@ -25,6 +62,25 @@ class StaffNotifier:
         self.enable_local_os_notify = enable_local_os_notify
         self.alert_webhook_url = alert_webhook_url.strip()
         self._is_macos = platform.system() == "Darwin"
+
+    @property
+    def webhook_channel(self) -> str:
+        return _detect_webhook_channel(self.alert_webhook_url)
+
+    def get_status(self) -> dict[str, Any]:
+        """返回不含任何密钥的脱敏提醒通道状态"""
+        host = ""
+        if self.alert_webhook_url:
+            try:
+                host = urlparse(self.alert_webhook_url).hostname or ""
+            except Exception:
+                host = ""
+        return {
+            "local_os_notify": self.enable_local_os_notify and self._is_macos,
+            "webhook_configured": bool(self.alert_webhook_url),
+            "webhook_channel": self.webhook_channel,
+            "webhook_host": host,
+        }
 
     async def notify_approval_required(
         self,
@@ -60,6 +116,30 @@ class StaffNotifier:
             extra={"buyer": buyer_label, "reason": reason},
         )
 
+    async def send_test_notification(self) -> dict[str, Any]:
+        """在工作台一键发送测试提醒（同时验证本机提示音与手机端 Webhook 通道）"""
+        title = "微信小店客服 · 提醒通道测试"
+        body = "这是一条来自智能客服工作台的测试强提醒。大额退款审批与买家转人工都会第一时间推送至此。"
+        result: dict[str, Any] = {
+            "local_os_sent": False,
+            "webhook_configured": bool(self.alert_webhook_url),
+            "webhook_channel": self.webhook_channel,
+            "webhook_ok": False,
+            "webhook_status_code": 0,
+            "webhook_error": "",
+        }
+        if self.enable_local_os_notify and self._is_macos:
+            await self._send_macos_alert(title, body, "/System/Library/Sounds/Glass.aiff")
+            result["local_os_sent"] = True
+        if self.alert_webhook_url:
+            ok, code, err = await self._send_webhook(
+                "test", title, body, {"source": "workbench_test"}, target_url=self.alert_webhook_url
+            )
+            result["webhook_ok"] = ok
+            result["webhook_status_code"] = code
+            result["webhook_error"] = err
+        return result
+
     async def _dispatch(
         self,
         *,
@@ -73,7 +153,7 @@ class StaffNotifier:
         if self.enable_local_os_notify and self._is_macos:
             tasks.append(self._send_macos_alert(title, body, sound_file))
         if self.alert_webhook_url:
-            tasks.append(self._send_webhook(kind, title, body, extra))
+            tasks.append(self._send_webhook(kind, title, body, extra, target_url=self.alert_webhook_url))
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -111,25 +191,96 @@ class StaffNotifier:
         except Exception:
             return
 
+    def build_webhook_request(
+        self,
+        *,
+        channel: str,
+        kind: str,
+        title: str,
+        body: str,
+        extra: dict[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        """按目标平台自动组装最佳富文本/卡片协议（返回 ('json'|'form', payload)）"""
+        emoji = "💰" if kind == "approval" else ("🙋" if kind == "handoff" else "🔔")
+        header_template = "red" if kind == "approval" else ("orange" if kind == "handoff" else "blue")
+        md_lines = [f"**{emoji} {title}**", "", body]
+        if extra.get("amount"):
+            md_lines.append(f"- 涉及金额：¥{float(extra['amount']):.2f}")
+        if extra.get("approval_id"):
+            md_lines.append(f"- 审批工单：#{extra['approval_id']}")
+        md_text = "\n".join(md_lines)
+
+        if channel == "feishu":
+            return (
+                "json",
+                {
+                    "msg_type": "interactive",
+                    "card": {
+                        "header": {
+                            "title": {"tag": "plain_text", "content": f"{emoji} {title}"},
+                            "template": header_template,
+                        },
+                        "elements": [
+                            {"tag": "markdown", "content": md_text},
+                        ],
+                    },
+                },
+            )
+        if channel == "wecom":
+            return (
+                "json",
+                {
+                    "msgtype": "markdown",
+                    "markdown": {"content": md_text},
+                },
+            )
+        if channel == "dingtalk":
+            return (
+                "json",
+                {
+                    "msgtype": "markdown",
+                    "markdown": {"title": f"{emoji} {title}", "text": md_text},
+                },
+            )
+        if channel == "serverchan":
+            return ("form", {"title": f"{emoji} {title}", "desp": md_text})
+
+        return (
+            "json",
+            {
+                "msg_type": "text",
+                "msgtype": "text",
+                "kind": kind,
+                "title": title,
+                "content": {"text": f"{emoji} 【{title}】\n{body}"},
+                "text": {"content": f"{emoji} 【{title}】\n{body}"},
+                "extra": extra,
+            },
+        )
+
     async def _send_webhook(
         self,
         kind: str,
         title: str,
         body: str,
         extra: dict[str, Any],
-    ) -> None:
-        """外部机器人 Webhook 推送（兼容常见 JSON 文本协议）"""
-        payload = {
-            "msg_type": "text",
-            "msgtype": "text",
-            "kind": kind,
-            "title": title,
-            "content": {"text": f"【{title}】\n{body}"},
-            "text": {"content": f"【{title}】\n{body}"},
-            "extra": extra,
-        }
+        *,
+        target_url: str,
+    ) -> tuple[bool, int, str]:
+        """外部机器人 Webhook 推送（自动适配飞书/企业微信/钉钉/Server酱/通用 JSON）"""
+        if not _is_safe_webhook_url(target_url):
+            return False, 0, "Webhook URL 必须是公网 HTTPS 地址"
+        channel = _detect_webhook_channel(target_url)
+        mode, payload = self.build_webhook_request(
+            channel=channel, kind=kind, title=title, body=body, extra=extra
+        )
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                await client.post(self.alert_webhook_url, json=payload)
-        except Exception:
-            return
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                if mode == "form":
+                    resp = await client.post(target_url, data=payload)
+                else:
+                    resp = await client.post(target_url, json=payload)
+                ok = 200 <= resp.status_code < 300
+                return ok, resp.status_code, "" if ok else resp.text[:160]
+        except Exception as exc:
+            return False, 0, str(exc)[:160]

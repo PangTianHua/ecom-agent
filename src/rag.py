@@ -312,6 +312,10 @@ class _SqliteVectorCache:
                 (doc_id, model_ns, content_hash, json.dumps(vector), ts),
             )
 
+    def delete_doc_vector(self, doc_id: str) -> None:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM doc_vectors WHERE doc_id = ?", (doc_id,))
+
     def get_query_vector(self, query_hash: str, model_ns: str) -> list[float] | None:
         with self._conn() as conn:
             row = conn.execute(
@@ -469,6 +473,122 @@ class LocalKnowledgeRAG:
         except Exception:
             pass
         return DEFAULT_KNOWLEDGE_DOCS
+
+    def save_docs(self, docs: list[dict[str, Any]]) -> None:
+        """原子写入知识库 JSON 文件并刷新内存缓存"""
+        self.kb_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.kb_path.with_suffix(f".tmp.{int(time.time() * 1000)}")
+        tmp_path.write_text(json.dumps(docs, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path.replace(self.kb_path)
+        self._docs_cache = list(docs)
+        self._docs_mtime = self.kb_path.stat().st_mtime
+
+    def upsert_doc(
+        self,
+        *,
+        doc_id: str = "",
+        title: str,
+        category: str = "通用政策",
+        tags: list[str] | None = None,
+        content: str,
+    ) -> dict[str, Any]:
+        """新增或更新知识库条目（按 doc_id 幂等覆盖）"""
+        clean_title = (title or "").strip()
+        clean_content = (content or "").strip()
+        if not clean_title or not clean_content:
+            raise ValueError("知识库标题和正文均不能为空")
+        clean_cat = (category or "通用政策").strip() or "通用政策"
+        clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()][:20]
+
+        raw_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", (doc_id or "").strip())
+        if not raw_id:
+            raw_id = f"policy_{_sha256(clean_title + str(time.time()))[:8]}"
+
+        doc_obj = {
+            "id": raw_id,
+            "title": clean_title,
+            "category": clean_cat,
+            "tags": clean_tags,
+            "content": clean_content,
+        }
+        docs = [dict(d) for d in self.load_docs()]
+        replaced = False
+        for i, d in enumerate(docs):
+            if str(d.get("id", "")) == raw_id:
+                docs[i] = doc_obj
+                replaced = True
+                break
+        if not replaced:
+            docs.append(doc_obj)
+        self.save_docs(docs)
+        return doc_obj
+
+    def delete_doc(self, doc_id: str) -> bool:
+        """删除指定知识库条目并清理对应向量缓存"""
+        docs = [dict(d) for d in self.load_docs()]
+        kept = [d for d in docs if str(d.get("id", "")) != doc_id]
+        if len(kept) == len(docs):
+            return False
+        self.save_docs(kept)
+        if self._vector_cache is not None:
+            self._vector_cache.delete_doc_vector(doc_id)
+        return True
+
+    def sync_doc_vectors(self) -> dict[str, Any]:
+        """增量同步文档向量：仅对新增或正文发生变更的条目调用 Gemini Embedding，零浪费额度"""
+        if self.embedding_provider is None or self._vector_cache is None:
+            return {"enabled": False, "synced": 0, "mode": self.mode_name, "quota_exceeded": False, "error": ""}
+        docs = self.load_docs()
+        ns = self.embedding_provider.model_name
+        cached = self._vector_cache.get_doc_vectors(ns)
+        missing_docs: list[tuple[str, str, dict[str, str]]] = []
+        for doc in docs:
+            did = str(doc.get("id", ""))
+            title = str(doc.get("title", ""))
+            body = f"{' '.join(doc.get('tags', []))} {doc.get('content', '')}".strip()
+            h = _sha256(f"{title}\n{body}")
+            if did not in cached or cached[did][0] != h:
+                missing_docs.append((did, h, {"title": title, "text": body}))
+        if not missing_docs:
+            return {"enabled": True, "synced": 0, "mode": self.mode_name, "quota_exceeded": False, "error": ""}
+        try:
+            total_chars = sum(len(x[2].get("title", "")) + len(x[2].get("text", "")) for x in missing_docs)
+            batch_calls = max(1, (len(missing_docs) + 99) // 100)
+            self._consume_embed_quota_or_raise(calls=batch_calls, chars=total_chars)
+            vectors = self.embedding_provider.embed_documents([x[2] for x in missing_docs])
+            synced = 0
+            for (did, h, _), vec in zip(missing_docs, vectors):
+                if vec:
+                    self._vector_cache.put_doc_vector(did, ns, h, vec)
+                    synced += 1
+            return {"enabled": True, "synced": synced, "mode": self.mode_name, "quota_exceeded": False, "error": ""}
+        except EmbedQuotaExceededError as exc:
+            return {"enabled": True, "synced": 0, "mode": "bm25_quota_guard", "quota_exceeded": True, "error": str(exc)}
+        except Exception as exc:
+            return {"enabled": True, "synced": 0, "mode": "bm25", "quota_exceeded": False, "error": str(exc)[:180]}
+
+    async def aupsert_and_sync(
+        self,
+        *,
+        doc_id: str = "",
+        title: str,
+        category: str = "通用政策",
+        tags: list[str] | None = None,
+        content: str,
+    ) -> dict[str, Any]:
+        doc = await asyncio.to_thread(
+            self.upsert_doc,
+            doc_id=doc_id,
+            title=title,
+            category=category,
+            tags=tags,
+            content=content,
+        )
+        sync_info = await asyncio.to_thread(self.sync_doc_vectors)
+        return {"doc": doc, "sync": sync_info}
+
+    async def adelete_doc(self, doc_id: str) -> bool:
+        return await asyncio.to_thread(self.delete_doc, doc_id)
 
     async def asearch(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
         """异步检索入口：将同步 HTTP Embedding / SQLite I/O 卸载至线程池，绝不阻塞 FastAPI 事件循环"""

@@ -4,6 +4,7 @@ import uuid
 from typing import Any
 
 from src.agent import BuyerRuntimeContext, CardPayload, LangGraphEcomAgent
+from src.agent.memory import extract_booking_fields
 from src.channels.base import ChannelAdapter
 from src.notifier import StaffNotifier
 from src.storage import (
@@ -134,13 +135,38 @@ class SessionOrchestrator:
             return {"status": "duplicate_ignored", "msg_id": msg_id}
 
         session = self.storage.ensure_session(buyer_id, channel=channel)
-        self.storage.add_message(
+        saved_buyer_msg = self.storage.add_message(
             buyer_id=buyer_id,
             role="buyer",
             content=text,
             msg_id=msg_id,
             channel=channel,
         )
+
+        # 自动沉淀/增量合并结构化上门预约与定制报价草稿单（零 LLM 额外消耗，绝不存门牌号/手机号）
+        try:
+            existing_draft = self.storage.get_active_draft_booking(buyer_id)
+            booking_fields = extract_booking_fields(text, has_existing_draft=existing_draft is not None)
+            if booking_fields:
+                draft = self.storage.upsert_booking_draft(
+                    buyer_id,
+                    booking_fields,
+                    source_msg_id=int(saved_buyer_msg.get("id") or 0),
+                )
+                self.storage.add_event(
+                    "booking_draft_updated",
+                    buyer_id,
+                    {
+                        "booking_id": draft["id"],
+                        "service_type": draft["service_type"],
+                        "house_area": draft["house_area"],
+                        "house_type": draft["house_type"],
+                        "district": draft["district"],
+                        "preferred_time": draft["preferred_time"],
+                    },
+                )
+        except Exception:
+            pass
 
         # 1. HUMAN_HANDOFF：支持买家自助回复「开启AI」切回；否则 AI 严格静音并提醒人工
         if session["state"] == STATE_HUMAN_HANDOFF:
@@ -643,3 +669,72 @@ class SessionOrchestrator:
                 {"approval_id": approval_id, "decision": decision_upper, "thread_id": thread_id},
             )
             return updated or {}
+
+    async def staff_update_booking(
+        self,
+        booking_id: int,
+        *,
+        status: str | None = None,
+        service_type: str | None = None,
+        house_area: str | None = None,
+        house_type: str | None = None,
+        district: str | None = None,
+        preferred_time: str | None = None,
+        special_notes: str | None = None,
+        staff_quote: str | None = None,
+        staff_note: str | None = None,
+        notify_buyer: bool = False,
+    ) -> dict[str, Any]:
+        """人工客服在工作台更新/确认上门预约单与报价，并可选一键通知买家且同步写入 AI 上下文记忆"""
+        updated = self.storage.update_booking(
+            booking_id,
+            status=status,
+            service_type=service_type,
+            house_area=house_area,
+            house_type=house_type,
+            district=district,
+            preferred_time=preferred_time,
+            special_notes=special_notes,
+            staff_quote=staff_quote,
+            staff_note=staff_note,
+        )
+        if not updated:
+            raise ValueError(f"预约单 #{booking_id} 不存在")
+
+        buyer_id = updated["buyer_id"]
+        self.storage.add_event(
+            "booking_updated_by_staff",
+            buyer_id,
+            {
+                "booking_id": booking_id,
+                "status": updated["status"],
+                "staff_quote": updated["staff_quote"],
+                "preferred_time": updated["preferred_time"],
+                "notify_buyer": notify_buyer,
+            },
+        )
+
+        if notify_buyer:
+            parts = [f"服务项目：{updated['service_type']}"]
+            if updated.get("district"):
+                parts.append(f"区域：{updated['district']}")
+            if updated.get("house_type") or updated.get("house_area"):
+                parts.append(f"户型面积：{' '.join(x for x in (updated.get('house_type'), updated.get('house_area')) if x)}")
+            if updated.get("preferred_time"):
+                parts.append(f"预约时间：{updated['preferred_time']}")
+            if updated.get("special_notes"):
+                parts.append(f"附加需求：{updated['special_notes']}")
+            if updated.get("staff_quote"):
+                parts.append(f"人工核算报价：{updated['staff_quote']}")
+            if updated.get("staff_note"):
+                parts.append(f"备注说明：{updated['staff_note']}")
+
+            status_prefix = {
+                "CONFIRMED": "您好，人工客服已为您确认上门预约与报价信息：",
+                "COMPLETED": "您好，您的上门服务预约单已标记为完成：",
+                "CANCELLED": "您好，您的上门服务预约单已取消：",
+            }.get(updated["status"], "您好，人工客服已为您更新预约信息：")
+            msg_text = status_prefix + "\n" + "；".join(parts) + "。如有调整随时告诉我们～"
+            await self.staff_reply(buyer_id, msg_text, auto_pause_ai=False)
+
+        return updated
