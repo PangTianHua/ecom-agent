@@ -90,13 +90,20 @@ class StaffNotifier:
                 asyncio.create_task(proc_sound.wait())
 
             if shutil.which("osascript"):
-                safe_title = title.replace('"', "'")[:60]
-                safe_body = body.replace('"', "'").replace("\n", " ")[:140]
-                script = f'display notification "{safe_body}" with title "{safe_title}"'
+                safe_title = title.replace("\r", " ").replace("\n", " ")[:60]
+                safe_body = body.replace("\r", " ").replace("\n", " ")[:140]
+                # 使用 argv 参数传递，彻底杜绝 AppleScript 字符串插值注入
                 proc_msg = await asyncio.create_subprocess_exec(
                     "osascript",
                     "-e",
-                    script,
+                    "on run argv",
+                    "-e",
+                    "display notification (item 1 of argv) with title (item 2 of argv)",
+                    "-e",
+                    "end run",
+                    "--",
+                    safe_body,
+                    safe_title,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )

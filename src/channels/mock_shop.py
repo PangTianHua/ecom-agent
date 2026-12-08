@@ -79,29 +79,45 @@ class MockShopAdapter(ChannelAdapter):
         return self._products.get(product_id, {})
 
     async def list_orders(self, buyer_id: str) -> list[dict[str, Any]]:
-        # 演示身份隔离：默认 demo 账号可以看到示例订单；其他新测试 buyer 也返回示例订单方便体验
+        # 严格身份隔离：仅返回归属本人的订单；仅 buyer_demo_* 演示账号可查看内置示例订单（绝不放行其他真实买家订单）
         matched = [o for o in self._orders.values() if o["buyer_id"] == buyer_id]
         if matched:
             return matched
-        if buyer_id.startswith("buyer_"):
-            return list(self._orders.values())
+        if buyer_id.startswith("buyer_demo_"):
+            return [o for o in self._orders.values() if o["buyer_id"] == "buyer_demo_001"]
         return []
 
     async def get_order(self, buyer_id: str, order_id: str) -> dict[str, Any] | None:
         order = self._orders.get(order_id)
         if not order:
             return None
-        if order["buyer_id"] != buyer_id and not buyer_id.startswith("buyer_"):
-            return None
-        return order
+        if order["buyer_id"] == buyer_id:
+            return order
+        if buyer_id.startswith("buyer_demo_") and order["buyer_id"] == "buyer_demo_001":
+            return order
+        return None
 
-    async def list_aftersales(self, buyer_id: str) -> list[dict[str, Any]]:
+    def _ensure_demo_buyer_aftersales(self, buyer_id: str) -> list[dict[str, Any]]:
         matched = [a for a in self._aftersales.values() if a["buyer_id"] == buyer_id]
         if matched:
             return matched
-        if buyer_id.startswith("buyer_"):
-            return list(self._aftersales.values())
+        if buyer_id.startswith("buyer_demo_") and buyer_id != "buyer_demo_001":
+            suffix = buyer_id.replace("buyer_demo_", "")
+            cloned_id = f"AS2026120601_{suffix}"
+            self._aftersales[cloned_id] = {
+                "aftersale_order_id": cloned_id,
+                "order_id": "ORD20261206002",
+                "buyer_id": buyer_id,
+                "type": "仅退款（未发货）",
+                "amount": 159.0,
+                "status": "待商家审核",
+                "reason": "尺码拍错了想重拍",
+            }
+            return [self._aftersales[cloned_id]]
         return []
+
+    async def list_aftersales(self, buyer_id: str) -> list[dict[str, Any]]:
+        return self._ensure_demo_buyer_aftersales(buyer_id)
 
     async def accept_aftersale(self, aftersale_order_id: str) -> dict[str, Any]:
         item = self._aftersales.get(aftersale_order_id)

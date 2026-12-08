@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 from typing import Any
 
 import httpx
+import openai
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_openai import ChatOpenAI
 
@@ -127,7 +129,7 @@ def build_chat_model(
     api_key: str,
     base_url: str,
     model: str,
-    temperature: float = 0.3,
+    temperature: float = 0.15,
     max_tokens: int = 1200,
     timeout: float = 35.0,
 ) -> ChatOpenAICompatible:
@@ -146,9 +148,9 @@ async def invoke_llm_with_retry(
     runnable: Any,
     messages: list[BaseMessage],
     *,
-    max_attempts: int = 3,
+    max_attempts: int = 4,
 ) -> AIMessage:
-    """针对公网/TLS 瞬时抖动（如 SSLV3_ALERT_BAD_RECORD_MAC / EOF）自动指数退避重试"""
+    """针对 429 突发限流与公网/TLS 瞬时抖动（BAD_RECORD_MAC / EOF / 5xx）自动带抖动指数退避重试"""
     last_exc: Exception | None = None
     for attempt in range(max_attempts):
         try:
@@ -156,10 +158,25 @@ async def invoke_llm_with_retry(
             if isinstance(resp, AIMessage):
                 return repair_invalid_tool_calls(resp)
             return AIMessage(content=extract_text_content(resp))
-        except (httpx.HTTPError, OSError, TimeoutError, ConnectionError) as exc:
+        except openai.RateLimitError as exc:
             last_exc = exc
             if attempt < max_attempts - 1:
-                await asyncio.sleep(0.4 * (attempt + 1))
+                delay = (1.2 * (2**attempt)) + random.uniform(0.1, 0.4)
+                await asyncio.sleep(min(delay, 6.0))
+                continue
+            raise
+        except (
+            openai.APITimeoutError,
+            openai.APIConnectionError,
+            openai.InternalServerError,
+            httpx.HTTPError,
+            OSError,
+            TimeoutError,
+            ConnectionError,
+        ) as exc:
+            last_exc = exc
+            if attempt < max_attempts - 1:
+                await asyncio.sleep(0.5 * (attempt + 1) + random.uniform(0.05, 0.2))
                 continue
             raise
     raise last_exc or RuntimeError("LLM 请求失败")

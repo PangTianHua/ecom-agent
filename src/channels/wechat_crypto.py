@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import hmac
 import os
 import struct
 
@@ -36,7 +37,7 @@ class WeChatCrypto:
         """GET URL 有效性校验（SHA1(sort(token, timestamp, nonce))）"""
         raw = "".join(sorted([self.token, timestamp, nonce]))
         expected = hashlib.sha1(raw.encode("utf-8")).hexdigest()
-        return expected == signature
+        return hmac.compare_digest(expected, signature or "")
 
     def verify_msg_signature(
         self, msg_signature: str, timestamp: str, nonce: str, encrypted: str
@@ -44,7 +45,7 @@ class WeChatCrypto:
         """POST 密文消息签名校验（SHA1(sort(token, timestamp, nonce, encrypt))）"""
         raw = "".join(sorted([self.token, timestamp, nonce, encrypted]))
         expected = hashlib.sha1(raw.encode("utf-8")).hexdigest()
-        return expected == msg_signature
+        return hmac.compare_digest(expected, msg_signature or "")
 
     def decrypt(self, encrypted_b64: str) -> str:
         """解密微信推送的 Encrypt 字段，返回明文 JSON / XML 字符串"""

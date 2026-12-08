@@ -43,6 +43,9 @@
     .quick { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 8px; }
     .btn { background: #1f2937; color: #e2e8f0; border: 1px solid #374151; padding: 6px 10px; border-radius: 7px; font-size: 12px; cursor: pointer; }
     .btn:hover { background: #374151; }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .toast { display: none; position: fixed; top: 14px; right: 16px; z-index: 1200; max-width: 420px; background: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; border-radius: 8px; padding: 10px 14px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,0.45); }
+    .toast.show { display: block; }
     .btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; font-weight: 600; }
     .btn.primary:hover { background: #1d4ed8; }
     .btn.ok { background: #059669; border-color: #10b981; color: #fff; }
@@ -79,6 +82,7 @@
   </style>
 </head>
 <body>
+  <div id="errorToast" class="toast"></div>
   <div class="wrap">
     <header>
       <h1>微信小店智能客服 Agent · LangGraph v1.x 双视角工作台</h1>
@@ -114,7 +118,7 @@
           <span>买家聊天窗口</span>
           <span class="row">
             <span style="font-size:12px;">买家ID:</span>
-            <input id="buyerIdInput" value="buyer_demo_001" style="width:140px;padding:4px 8px;" onchange="loadBuyerMessages()" />
+            <input id="buyerIdInput" value="buyer_demo_001" style="width:140px;padding:4px 8px;" onchange="loadBuyerMessages(true)" onkeydown="if(event.key==='Enter' && !event.isComposing && event.keyCode!==229) loadBuyerMessages(true)" />
             <span id="buyerStateTag" class="tag AI_ACTIVE">AI托管中</span>
             <button class="btn" onclick="resetSession(document.getElementById('buyerIdInput').value.trim() || 'buyer_demo_001')">归档并重置</button>
           </span>
@@ -132,8 +136,8 @@
           <button class="btn" onclick="quickBuyer('忘掉之前我的偏好信息')">🧹 测遗忘权</button>
         </div>
         <div class="input-row">
-          <input id="buyerMsgInput" placeholder="输入买家咨询，回车发送（2秒内连发会自动防抖合并）..." onkeydown="if(event.key==='Enter') sendBuyerMsg()" />
-          <button class="btn primary" onclick="sendBuyerMsg()">发送</button>
+          <input id="buyerMsgInput" placeholder="输入买家咨询，回车发送（2秒内连发会自动防抖合并）..." onkeydown="if(event.key==='Enter' && !event.isComposing && event.keyCode!==229) sendBuyerMsg()" />
+          <button id="buyerSendBtn" class="btn primary" onclick="sendBuyerMsg()">发送</button>
         </div>
       </div>
 
@@ -168,8 +172,8 @@
         <div id="staffReason" class="hint">点击左侧会话即可查看详情、客户长期客观偏好或发送人工消息。</div>
         <div id="staffChat" class="chat-box"></div>
         <div class="input-row">
-          <input id="staffReplyInput" placeholder="输入人工客服回复（发送后直达买家并自动同步写入 LangGraph 记忆）..." onkeydown="if(event.key==='Enter') sendStaffReply()" />
-          <button class="btn primary" onclick="sendStaffReply()">人工发送</button>
+          <input id="staffReplyInput" placeholder="输入人工客服回复（发送后直达买家并自动同步写入 LangGraph 记忆）..." onkeydown="if(event.key==='Enter' && !event.isComposing && event.keyCode!==229) sendStaffReply()" />
+          <button id="staffSendBtn" class="btn primary" onclick="sendStaffReply()">人工发送</button>
         </div>
         <div class="chk-row">
           <label><input type="checkbox" id="autoPauseChk" checked /> 人工发送后自动暂停 AI（防抢话）</label>
@@ -221,6 +225,35 @@
     let repeatReminderTimer = null;
     let acknowledgedAlertSig = '';
     const BASE_TITLE = '微信小店智能客服 Agent · LangGraph 双视角工作台';
+    const ADMIN_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
+    const lastRenderSig = {};
+    let toastTimer = null;
+    let pollTimer = null;
+    let isRefreshing = false;
+
+    function showError(msg) {
+      const el = document.getElementById('errorToast');
+      if (!el) return;
+      el.textContent = '⚠️ ' + msg;
+      el.classList.add('show');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 4500);
+    }
+
+    async function apiFetch(url, options = {}) {
+      const headers = Object.assign({}, options.headers || {});
+      if (ADMIN_TOKEN) headers['X-Admin-Token'] = ADMIN_TOKEN;
+      const res = await fetch(url, Object.assign({}, options, { headers }));
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const errJson = await res.json();
+          if (errJson && errJson.detail) detail = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
+        } catch {}
+        throw new Error(detail);
+      }
+      return res;
+    }
 
     // 首次点击页面任意位置自动解锁 Web Audio，防止浏览器静音策略拦截审批提示音
     function ensureAudioCtx() {
@@ -235,7 +268,20 @@
     document.addEventListener('click', () => { ensureAudioCtx(); }, { once: true });
 
     function escapeHtml(str) {
-      return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function safeRoleClass(role) {
+      return (role === 'buyer' || role === 'ai' || role === 'human_staff') ? role : 'ai';
+    }
+
+    function safeStateClass(state) {
+      return (state === 'AI_ACTIVE' || state === 'WAITING_APPROVAL' || state === 'HUMAN_HANDOFF') ? state : 'AI_ACTIVE';
     }
 
     function displayBuyerName(session) {
@@ -352,30 +398,37 @@
       return s;
     }
 
-    function renderMessages(container, messages) {
+    function renderMessages(container, messages, force = false) {
+      const sigKey = 'msg_' + container.id;
+      const sig = JSON.stringify((messages || []).map(m => [m.id, m.role, m.content, m.latency_ms, (m.tool_calls || []).length, (m.graph_trace || []).length]));
+      if (!force && lastRenderSig[sigKey] === sig) return;
+      lastRenderSig[sigKey] = sig;
+
       const wasAtBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 40;
       if (!messages.length) {
         container.innerHTML = '<div class="hint" style="padding:12px;">暂无对话记录，发一条消息试试吧。</div>';
         return;
       }
       container.innerHTML = messages.map(m => {
-        const roleName = m.role === 'buyer' ? '买家' : (m.role === 'human_staff' ? '人工客服' : 'AI 客服');
-        let meta = `<span>#${m.id} · ${roleName} · ${m.created_at.slice(11)}</span>`;
+        const roleCls = safeRoleClass(m.role);
+        const roleName = roleCls === 'buyer' ? '买家' : (roleCls === 'human_staff' ? '人工客服' : 'AI 客服');
+        const safeId = Number(m.id) || 0;
+        let meta = `<span>#${safeId} · ${roleName} · ${escapeHtml(String(m.created_at || '').slice(11))}</span>`;
         if (m.tool_calls && m.tool_calls.length) {
           meta += m.tool_calls.map(t => {
-            const perm = t.permission ? ` [${t.permission.split('_')[0]}]` : '';
+            const perm = t.permission ? ` [${String(t.permission).split('_')[0]}]` : '';
             return `<span class="tag tool">Tool: ${escapeHtml(t.tool)}${escapeHtml(perm)}</span>`;
           }).join('');
         }
         if (m.latency_ms) {
-          meta += `<span>${m.latency_ms}ms</span>`;
+          meta += `<span>${escapeHtml(m.latency_ms)}ms</span>`;
         }
-        meta += `<button class="debug-btn" title="复制该条消息的上下文、图轨迹和工具详情，方便快速排错定位" onclick="copyMsgDebug(${m.id}, this)">🐛 排错快照</button>`;
+        meta += `<button class="debug-btn" title="复制该条消息的上下文、图轨迹和工具详情，方便快速排错定位" onclick="copyMsgDebug(${safeId}, this)">🐛 排错快照</button>`;
         let traceHtml = '';
         if (m.graph_trace && m.graph_trace.length) {
           traceHtml = `<div class="trace-line">Graph: ${escapeHtml(m.graph_trace.join(' → '))}</div>`;
         }
-        return `<div class="msg ${m.role}">${escapeHtml(m.content)}<div class="meta">${meta}</div>${traceHtml}</div>`;
+        return `<div class="msg ${roleCls}">${escapeHtml(m.content)}<div class="meta">${meta}</div>${traceHtml}</div>`;
       }).join('');
       if (wasAtBottom) container.scrollTop = container.scrollHeight;
     }
@@ -383,16 +436,24 @@
     async function sendBuyerMsg(textOverride = null, extra = {}) {
       const buyerId = document.getElementById('buyerIdInput').value.trim() || 'buyer_demo_001';
       const input = document.getElementById('buyerMsgInput');
+      const btn = document.getElementById('buyerSendBtn');
       const text = (textOverride !== null ? textOverride : input.value).trim();
       if (!text && !extra.card_type) return;
-      if (textOverride === null && !extra.card_type) input.value = '';
-      await fetch('/api/buyer/send', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({buyer_id: buyerId, message: text, ...extra})
-      });
-      await loadBuyerMessages();
-      await loadEvents();
+      if (btn) btn.disabled = true;
+      try {
+        await apiFetch('/api/buyer/send', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({buyer_id: buyerId, message: text, ...extra})
+        });
+        if (textOverride === null && !extra.card_type) input.value = '';
+        await loadBuyerMessages(true);
+        await loadEvents();
+      } catch (err) {
+        showError('发送失败：' + err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     function quickBuyer(text) { sendBuyerMsg(text); }
@@ -417,18 +478,23 @@
       setTimeout(() => sendBuyerMsg('帮我查一下我昨天买的衣服发货了没有'), 600);
     }
 
-    async function loadBuyerMessages() {
+    async function loadBuyerMessages(force = false) {
       const buyerId = document.getElementById('buyerIdInput').value.trim() || 'buyer_demo_001';
-      const res = await fetch('/api/staff/sessions/' + encodeURIComponent(buyerId) + '/messages');
+      const res = await apiFetch('/api/staff/sessions/' + encodeURIComponent(buyerId) + '/messages');
       const data = await res.json();
       const tag = document.getElementById('buyerStateTag');
-      tag.className = 'tag ' + data.session.state;
+      const stCls = safeStateClass(data.session.state);
+      tag.className = 'tag ' + stCls;
       tag.textContent = stateLabel(data.session.state);
-      renderMessages(document.getElementById('buyerChat'), data.messages);
+      renderMessages(document.getElementById('buyerChat'), data.messages, force);
     }
 
-    function renderMemories(memories) {
+    function renderMemories(memories, force = false) {
       const el = document.getElementById('memoryList');
+      const sig = JSON.stringify((memories || []).map(m => [m.slot_key, m.value, m.updated_at, m.source]));
+      if (!force && lastRenderSig['memories'] === sig) return;
+      lastRenderSig['memories'] = sig;
+
       if (!memories || !memories.length) {
         el.innerHTML = '<div class="hint">暂无长期业务槽位（买家提到房屋面积/尺码/预约时间/发票偏好后会自动沉淀，30天自动过期）。</div>';
         return;
@@ -439,7 +505,7 @@
             <strong>${escapeHtml(m.slot_label)}</strong>：${escapeHtml(m.value)}
             <div style="font-size:10.5px;color:#64748b;">更新 ${escapeHtml(String(m.updated_at).slice(0, 10))} · 来源 ${escapeHtml(m.source)}</div>
           </div>
-          <button class="btn" style="padding:3px 7px;" onclick="deleteMemorySlot('${encodeURIComponent(m.slot_key)}')">删除</button>
+          <button class="btn" style="padding:3px 7px;" data-slot-key="${escapeHtml(m.slot_key)}" onclick="deleteMemorySlotEl(this)">删除</button>
         </div>
       `).join('');
     }
@@ -450,29 +516,33 @@
       if (!slotKey) return;
       const val = prompt(`请输入「${slotKey}」的客观业务偏好值（严禁输入手机号/门牌号等敏感隐私）：`, '');
       if (!val) return;
-      const res = await fetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/memories', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({slot_key: slotKey.trim(), value: val.trim()})
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        alert('保存失败：' + (err.detail || res.status));
-        return;
+      try {
+        await apiFetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/memories', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({slot_key: slotKey.trim(), value: val.trim()})
+        });
+        await loadStaffOverview(true);
+      } catch (err) {
+        alert('保存失败：' + err.message);
       }
-      await loadStaffOverview();
     }
 
-    async function deleteMemorySlot(encodedKey) {
-      if (!selectedStaffBuyer) return;
-      await fetch(`/api/staff/sessions/${encodeURIComponent(selectedStaffBuyer)}/memories/${encodedKey}`, {
-        method: 'DELETE'
-      });
-      await loadStaffOverview();
+    async function deleteMemorySlotEl(btn) {
+      const slotKey = btn && btn.dataset ? btn.dataset.slotKey : '';
+      if (!selectedStaffBuyer || !slotKey) return;
+      try {
+        await apiFetch(`/api/staff/sessions/${encodeURIComponent(selectedStaffBuyer)}/memories/${encodeURIComponent(slotKey)}`, {
+          method: 'DELETE'
+        });
+        await loadStaffOverview(true);
+      } catch (err) {
+        showError('删除记忆失败：' + err.message);
+      }
     }
 
-    async function loadStaffOverview() {
-      const res = await fetch('/api/staff/sessions');
+    async function loadStaffOverview(force = false) {
+      const res = await apiFetch('/api/staff/sessions');
       const data = await res.json();
       const modeBadge = document.getElementById('modeBadge');
       modeBadge.className = 'badge ' + (data.channel_mode === 'wechat_live' ? 'live' : 'mock');
@@ -573,63 +643,73 @@
       });
 
       const listEl = document.getElementById('sessionList');
-      if (!sortedSessions.length) {
-        listEl.innerHTML = '<div class="hint">暂无会话</div>';
-      } else {
-        listEl.innerHTML = sortedSessions.map(s => {
-          const needs = s.state !== 'AI_ACTIVE' || s.unread_count > 0;
-          const unreadHtml = s.unread_count > 0 ? `<span class="unread-dot">${s.unread_count}</span>` : '';
-          const title = s.remark ? escapeHtml(s.remark) : escapeHtml(s.buyer_id);
-          const subId = s.remark ? `<div style="font-size:11px;color:#64748b;margin-top:2px;">ID: ${escapeHtml(s.buyer_id)} · 轮次e${s.thread_epoch || 1}</div>` : `<div style="font-size:11px;color:#64748b;margin-top:2px;">线程 e${s.thread_epoch || 1}</div>`;
-          return `
-          <div class="session-item ${s.buyer_id === selectedStaffBuyer ? 'active' : ''} ${needs ? 'needs-human' : ''}" onclick="selectStaffBuyer('${encodeURIComponent(s.buyer_id)}')">
-            <div class="row" style="justify-content:space-between;">
-              <strong style="font-size:13px;max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${title}</strong>
-              <span class="row" style="gap:4px;">
-                ${unreadHtml}
-                <span class="tag ${s.state}">${stateLabel(s.state)}</span>
-              </span>
+      const sessionSig = selectedStaffBuyer + '||' + JSON.stringify(sortedSessions.map(s => [s.buyer_id, s.state, s.unread_count, s.remark, s.thread_epoch, s.last_message]));
+      if (force || lastRenderSig['sessions'] !== sessionSig) {
+        lastRenderSig['sessions'] = sessionSig;
+        if (!sortedSessions.length) {
+          listEl.innerHTML = '<div class="hint">暂无会话</div>';
+        } else {
+          listEl.innerHTML = sortedSessions.map(s => {
+            const needs = s.state !== 'AI_ACTIVE' || s.unread_count > 0;
+            const unreadHtml = s.unread_count > 0 ? `<span class="unread-dot">${Number(s.unread_count) || 0}</span>` : '';
+            const title = s.remark ? escapeHtml(s.remark) : escapeHtml(s.buyer_id);
+            const subId = s.remark ? `<div style="font-size:11px;color:#64748b;margin-top:2px;">ID: ${escapeHtml(s.buyer_id)} · 轮次e${Number(s.thread_epoch) || 1}</div>` : `<div style="font-size:11px;color:#64748b;margin-top:2px;">线程 e${Number(s.thread_epoch) || 1}</div>`;
+            const stCls = safeStateClass(s.state);
+            return `
+            <div class="session-item ${s.buyer_id === selectedStaffBuyer ? 'active' : ''} ${needs ? 'needs-human' : ''}" data-buyer-id="${escapeHtml(s.buyer_id)}" onclick="selectStaffBuyerEl(this)">
+              <div class="row" style="justify-content:space-between;">
+                <strong style="font-size:13px;max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${title}</strong>
+                <span class="row" style="gap:4px;">
+                  ${unreadHtml}
+                  <span class="tag ${stCls}">${escapeHtml(stateLabel(s.state))}</span>
+                </span>
+              </div>
+              ${subId}
+              <div class="session-preview">${escapeHtml(s.last_message || '暂无消息')}</div>
             </div>
-            ${subId}
-            <div class="session-preview">${escapeHtml(s.last_message || '暂无消息')}</div>
-          </div>
-        `;
-        }).join('');
+          `;
+          }).join('');
+        }
       }
 
       const appEl = document.getElementById('approvalList');
-      if (!data.all_approvals.length) {
-        appEl.innerHTML = '<div class="hint">暂无审批记录（在模拟买家端点击「触发HITL审批」可体验 LangGraph 原生中断与恢复）</div>';
-      } else {
-        appEl.innerHTML = data.all_approvals.map(a => {
-          const p = a.payload || {};
-          const metaLine = [
-            p.aftersale_order_id ? `售后单: ${escapeHtml(p.aftersale_order_id)}` : '',
-            p.order_id ? `订单: ${escapeHtml(p.order_id)}` : '',
-            p.amount ? `金额: ¥${Number(p.amount).toFixed(2)}` : ''
-          ].filter(Boolean).join(' ｜ ');
-          return `
-          <div class="approval-card ${a.status === 'PENDING' ? 'pending' : ''}">
-            <div class="row" style="justify-content:space-between;margin-bottom:6px;">
-              <strong>工单 #${a.id} · ${escapeHtml(a.action_type)}</strong>
-              <span class="tag ${a.status === 'PENDING' ? 'WAITING_APPROVAL' : (a.status === 'ESCALATED' ? 'HUMAN_HANDOFF' : 'AI_ACTIVE')}">${escapeHtml(a.status)}</span>
-            </div>
-            <div>${escapeHtml(a.summary)}</div>
-            ${metaLine ? `<div style="font-size:11.5px;color:#fbbf24;margin-top:4px;">${metaLine}</div>` : ''}
-            ${a.status === 'PENDING' ? `
-              <div class="row" style="margin-top:8px;">
-                <button class="btn ok" onclick="decideApproval(${a.id}, 'APPROVE')">✅ 同意并执行</button>
-                <button class="btn danger" onclick="decideApprovalWithNote(${a.id}, 'REJECT')">❌ 拒绝</button>
-                <button class="btn warn" onclick="decideApproval(${a.id}, 'ESCALATE')">💬 转人工沟通</button>
+      const approvalSig = JSON.stringify(data.all_approvals.map(a => [a.id, a.status, a.decision_note, a.decided_at]));
+      if (force || lastRenderSig['approvals'] !== approvalSig) {
+        lastRenderSig['approvals'] = approvalSig;
+        if (!data.all_approvals.length) {
+          appEl.innerHTML = '<div class="hint">暂无审批记录（在模拟买家端点击「触发HITL审批」可体验 LangGraph 原生中断与恢复）</div>';
+        } else {
+          appEl.innerHTML = data.all_approvals.map(a => {
+            const safeAid = Number(a.id) || 0;
+            const p = a.payload || {};
+            const metaLine = [
+              p.aftersale_order_id ? `售后单: ${escapeHtml(p.aftersale_order_id)}` : '',
+              p.order_id ? `订单: ${escapeHtml(p.order_id)}` : '',
+              p.amount ? `金额: ¥${Number(p.amount).toFixed(2)}` : ''
+            ].filter(Boolean).join(' ｜ ');
+            return `
+            <div class="approval-card ${a.status === 'PENDING' ? 'pending' : ''}">
+              <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+                <strong>工单 #${safeAid} · ${escapeHtml(a.action_type)}</strong>
+                <span class="tag ${a.status === 'PENDING' ? 'WAITING_APPROVAL' : (a.status === 'ESCALATED' || a.status === 'FAILED' ? 'HUMAN_HANDOFF' : 'AI_ACTIVE')}">${escapeHtml(a.status)}</span>
               </div>
-            ` : `<div class="hint" style="margin-top:6px;">处理结果：${escapeHtml(a.decision_note)} (${escapeHtml(a.decided_at)})</div>`}
-          </div>
-        `;
-        }).join('');
+              <div>${escapeHtml(a.summary)}</div>
+              ${metaLine ? `<div style="font-size:11.5px;color:#fbbf24;margin-top:4px;">${metaLine}</div>` : ''}
+              ${a.status === 'PENDING' ? `
+                <div class="row" style="margin-top:8px;">
+                  <button class="btn ok" onclick="decideApproval(${safeAid}, 'APPROVE', '', this)">✅ 同意并执行</button>
+                  <button class="btn danger" onclick="decideApprovalWithNote(${safeAid}, 'REJECT', this)">❌ 拒绝</button>
+                  <button class="btn warn" onclick="decideApproval(${safeAid}, 'ESCALATE', '', this)">💬 转人工沟通</button>
+                </div>
+              ` : `<div class="hint" style="margin-top:6px;">处理结果：${escapeHtml(a.decision_note)} (${escapeHtml(a.decided_at)})</div>`}
+            </div>
+          `;
+          }).join('');
+        }
       }
 
       if (selectedStaffBuyer) {
-        const msgRes = await fetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/messages');
+        const msgRes = await apiFetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/messages');
         const msgData = await msgRes.json();
         const s = msgData.session;
         const label = s.remark ? `${s.remark} (${selectedStaffBuyer.slice(0, 10)}…)` : selectedStaffBuyer;
@@ -637,43 +717,57 @@
         const reasonPart = s.handoff_reason ? `触发原因：${s.handoff_reason}` : '当前由 AI 正常托管';
         const notePart = s.note ? ` ｜ 客户备忘：${s.note}` : '';
         document.getElementById('staffReason').textContent = reasonPart + notePart;
-        renderMessages(document.getElementById('staffChat'), msgData.messages);
-        renderMemories(msgData.memories || []);
+        renderMessages(document.getElementById('staffChat'), msgData.messages, force);
+        renderMemories(msgData.memories || [], force);
       }
     }
 
-    function selectStaffBuyer(encodedId) {
-      selectedStaffBuyer = decodeURIComponent(encodedId);
-      loadStaffOverview();
+    function selectStaffBuyerEl(el) {
+      const buyerId = el && el.dataset ? el.dataset.buyerId : '';
+      if (!buyerId) return;
+      selectedStaffBuyer = buyerId;
+      loadStaffOverview(true);
     }
 
     async function sendStaffReply() {
       const input = document.getElementById('staffReplyInput');
+      const btn = document.getElementById('staffSendBtn');
       const text = input.value.trim();
       if (!text || !selectedStaffBuyer) return;
-      input.value = '';
       const autoPause = document.getElementById('autoPauseChk').checked;
-      await fetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/reply', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({message: text, auto_pause_ai: autoPause})
-      });
-      await refreshAll();
+      if (btn) btn.disabled = true;
+      try {
+        await apiFetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/reply', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({message: text, auto_pause_ai: autoPause})
+        });
+        input.value = '';
+        await refreshAll(true);
+      } catch (err) {
+        showError('人工发送失败：' + err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     async function changeSessionState(state) {
       if (!selectedStaffBuyer) return;
       const notifyBuyer = document.getElementById('notifyResumeChk').checked;
-      await fetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/state', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          state,
-          reason: state === 'HUMAN_HANDOFF' ? '人工主动接管' : '',
-          notify_buyer: notifyBuyer
-        })
-      });
-      await refreshAll();
+      try {
+        await apiFetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/state', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            state,
+            reason: state === 'HUMAN_HANDOFF' ? '人工主动接管' : '',
+            notify_buyer: notifyBuyer
+          })
+        });
+        await refreshAll(true);
+      } catch (err) {
+        showError('切换状态失败：' + err.message);
+      }
     }
 
     async function editSessionRemark() {
@@ -683,46 +777,62 @@
       if (remark === null) return;
       const note = prompt(`可选：填写客户备忘信息（如需求/好友身份）：`, cur.note || '');
       if (note === null) return;
-      await fetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/remark', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({remark, note})
-      });
-      await refreshAll();
+      try {
+        await apiFetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/remark', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({remark, note})
+        });
+        await refreshAll(true);
+      } catch (err) {
+        showError('更新备注失败：' + err.message);
+      }
     }
 
     async function resetSession(buyerId) {
       if (!buyerId) return;
       if (!confirm(`确定归档并清空「${buyerId}」的短期对话吗？\n\n原记录会自动备份到本机 data/archives/，并切换到全新的 LangGraph 线程。`)) return;
       const clearLongTerm = confirm('是否同时清空该客户的「长期业务偏好记忆」？\n\n点「确定」= 彻底重置（模拟全新陌生客户）\n点「取消」= 保留长期业务偏好（模拟老客复购）');
-      const res = await fetch('/api/staff/sessions/' + encodeURIComponent(buyerId) + '/reset', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({clear_long_term: clearLongTerm})
-      });
-      const data = await res.json();
-      alert(
-        `已归档 ${data.deleted_messages} 条消息` +
-        (data.archive_file ? `至：\n${data.archive_file}` : '') +
-        `\n已切换至新线程 e${data.session.thread_epoch}` +
-        (clearLongTerm ? `（并清空 ${data.cleared_long_term_memories} 条长期记忆）` : '（已保留长期业务偏好）')
-      );
-      await refreshAll();
+      try {
+        const res = await apiFetch('/api/staff/sessions/' + encodeURIComponent(buyerId) + '/reset', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({clear_long_term: clearLongTerm})
+        });
+        const data = await res.json();
+        alert(
+          `已归档 ${data.deleted_messages} 条消息` +
+          (data.archive_file ? `至：\n${data.archive_file}` : '') +
+          `\n已切换至新线程 e${data.session.thread_epoch}` +
+          (clearLongTerm ? `（并清空 ${data.cleared_long_term_memories} 条长期记忆）` : '（已保留长期业务偏好）')
+        );
+        await refreshAll(true);
+      } catch (err) {
+        showError('归档重置失败：' + err.message);
+      }
     }
 
-    async function decideApproval(id, decision, note = '') {
-      await fetch(`/api/staff/approvals/${id}/decide`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({decision, note})
-      });
-      await refreshAll();
+    async function decideApproval(id, decision, note = '', btn = null) {
+      const card = btn ? btn.closest('.approval-card') : null;
+      const buttons = card ? Array.from(card.querySelectorAll('button')) : (btn ? [btn] : []);
+      buttons.forEach(b => { b.disabled = true; });
+      try {
+        await apiFetch(`/api/staff/approvals/${id}/decide`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({decision, note})
+        });
+        await refreshAll(true);
+      } catch (err) {
+        showError('审批执行失败：' + err.message);
+        buttons.forEach(b => { b.disabled = false; });
+      }
     }
 
-    async function decideApprovalWithNote(id, decision) {
+    async function decideApprovalWithNote(id, decision, btn = null) {
       const note = prompt('请输入拒绝原因（留空则使用默认礼貌模板）：', '商品已发出，建议签收拒收或联系人工进一步核实');
       if (note === null) return;
-      await decideApproval(id, decision, note);
+      await decideApproval(id, decision, note, btn);
     }
 
     async function copyTextOrOpenModal(text, title, btn) {
@@ -757,44 +867,66 @@
     }
 
     async function copyMsgDebug(msgId, btn) {
-      const res = await fetch('/api/debug/message/' + msgId);
-      if (!res.ok) return;
-      const data = await res.json();
-      await copyTextOrOpenModal(data.copy_text, `消息 #${msgId} 排错定位快照`, btn);
+      try {
+        const res = await apiFetch('/api/debug/message/' + msgId);
+        const data = await res.json();
+        await copyTextOrOpenModal(data.copy_text, `消息 #${msgId} 排错定位快照`, btn);
+      } catch (err) {
+        showError('导出排错快照失败：' + err.message);
+      }
     }
 
     async function copySessionDebug(btn) {
       if (!selectedStaffBuyer) return;
-      const res = await fetch('/api/debug/session/' + encodeURIComponent(selectedStaffBuyer) + '/snapshot?limit=12');
-      if (!res.ok) return;
-      const data = await res.json();
-      await copyTextOrOpenModal(data.copy_text, `会话「${data.remark || data.buyer_id_masked}」排错定位快照`, btn);
+      try {
+        const res = await apiFetch('/api/debug/session/' + encodeURIComponent(selectedStaffBuyer) + '/snapshot?limit=12');
+        const data = await res.json();
+        await copyTextOrOpenModal(data.copy_text, `会话「${data.remark || data.buyer_id_masked}」排错定位快照`, btn);
+      } catch (err) {
+        showError('导出会话快照失败：' + err.message);
+      }
     }
 
-    async function loadEvents() {
-      const res = await fetch('/api/events');
+    async function loadEvents(force = false) {
+      const res = await apiFetch('/api/events');
       const data = await res.json();
       const box = document.getElementById('eventsBox');
+      const sig = JSON.stringify((data.events || []).map(e => [e.id, e.kind, e.created_at]));
+      if (!force && lastRenderSig['events'] === sig) return;
+      lastRenderSig['events'] = sig;
+
       if (!data.events.length) {
         box.textContent = '暂无日志';
         return;
       }
       box.innerHTML = data.events.map(e => `
         <div class="evt">
-          <div class="evt-head">[${escapeHtml(e.created_at.slice(11))}] ${escapeHtml(e.kind)} · ${escapeHtml(e.source)}</div>
+          <div class="evt-head">[${escapeHtml(String(e.created_at || '').slice(11))}] ${escapeHtml(e.kind)} · ${escapeHtml(e.source)}</div>
           <div>${escapeHtml(JSON.stringify(e.detail))}</div>
         </div>
       `).join('');
     }
 
-    async function refreshAll() {
+    async function refreshAll(force = false) {
+      if (isRefreshing && !force) return;
+      isRefreshing = true;
       try {
-        await Promise.all([loadBuyerMessages(), loadStaffOverview(), loadEvents()]);
+        await Promise.all([loadBuyerMessages(force), loadStaffOverview(force), loadEvents(force)]);
       } catch {}
+      finally {
+        isRefreshing = false;
+      }
     }
 
-    refreshAll();
-    setInterval(refreshAll, 2000);
+    function scheduleNextRefresh() {
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = setTimeout(async () => {
+        await refreshAll(false);
+        scheduleNextRefresh();
+      }, 2000);
+    }
+
+    refreshAll(true).finally(scheduleNextRefresh);
   </script>
 </body>
 </html>

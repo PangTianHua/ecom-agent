@@ -112,23 +112,46 @@ class SafeMathSandbox:
             if len(node.args) > 5:
                 raise SafeMathSandboxError("函数参数过多")
             args = [cls._eval_node(a) for a in node.args]
-            if node.func.id == "round" and len(args) == 2:
-                return float(round(args[0], int(args[1])))
-            return float(_ALLOWED_FUNCS[node.func.id](*args))
+            fname = node.func.id
+            if fname == "abs":
+                if len(args) != 1:
+                    raise SafeMathSandboxError("abs 仅接受 1 个数值参数")
+                return float(abs(args[0]))
+            if fname == "round":
+                if len(args) not in (1, 2):
+                    raise SafeMathSandboxError("round 仅接受 1 或 2 个参数")
+                if len(args) == 2:
+                    ndigits = int(args[1])
+                    if ndigits < -4 or ndigits > 6:
+                        raise SafeMathSandboxError("round 小数位数必须在 -4 到 6 之间")
+                    return float(round(args[0], ndigits))
+                return float(round(args[0]))
+            if fname in ("min", "max"):
+                if len(args) < 2:
+                    raise SafeMathSandboxError(f"{fname} 至少需要 2 个数值参数")
+                return float(_ALLOWED_FUNCS[fname](*args))
+            raise SafeMathSandboxError(f"不支持的函数调用: {fname}")
 
         raise SafeMathSandboxError(f"安全沙箱禁止节点类型: {type(node).__name__}")
 
 
 # ---------------- Layer A: PII Redaction & Tool Execution Sandbox ----------------
 
-_PHONE_RE = re.compile(r"(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)")
+_PHONE_RE = re.compile(r"(?<!\d)(1[3-9]\d)[\s\-]?\d{4}[\s\-]?(\d{4})(?!\d)")
 _IDCARD_RE = re.compile(r"(?<!\d)([1-9]\d{5})(?:19|20)\d{6}(\d{3}[\dXx])(?!\d)")
-_BANKCARD_RE = re.compile(r"(?<!\d)(\d{4})\d{8,12}(\d{4})(?!\d)")
+_BANKCARD_RE = re.compile(r"(?<!\d)(\d{4})(?:[\s\-]?\d{4}){2,3}[\s\-]?(\d{3,4})(?!\d)")
 _TOKEN_RE = re.compile(r"(?i)(bearer\s+|access_token[\"'\s:=]+)([A-Za-z0-9_\-\.]{12,})")
+_DETAIL_ADDR_RE = re.compile(
+    r"[\u4e00-\u9fff]{2,10}(?:区|县|路|街|道|花园|小区|广场|大厦|公寓|现代城)"
+    r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{0,12}(?:\d+号楼|\d+栋|\d+幢|\d+单元|\d+号|\d+室|\d+楼|[A-Za-z]座\d{0,5}))+"
+)
+_DOORPLATE_RE = re.compile(
+    r"(?:\d+号楼|\d+栋|\d+幢|[A-Za-z]座)\s*(?:\d+单元\s*)?\d{2,5}室?"
+)
 
 
 def redact_pii_text(text: str) -> tuple[str, int]:
-    """对送入 LLM 上下文和公开日志的文本执行 PII 与凭证脱敏"""
+    """对送入 LLM 上下文、调试快照和公开日志的文本执行 PII 与凭证脱敏（含分隔符手机号/银行卡与精确门牌地址）"""
     count = 0
 
     def _sub(pattern: re.Pattern[str], repl: str, src: str) -> str:
@@ -141,6 +164,8 @@ def redact_pii_text(text: str) -> tuple[str, int]:
     out = _sub(_IDCARD_RE, r"\1********\2", out)
     out = _sub(_BANKCARD_RE, r"\1********\2", out)
     out = _sub(_TOKEN_RE, r"\1[REDACTED]", out)
+    out = _sub(_DETAIL_ADDR_RE, "[详细地址已脱敏]", out)
+    out = _sub(_DOORPLATE_RE, "[门牌号已脱敏]", out)
     return out, count
 
 

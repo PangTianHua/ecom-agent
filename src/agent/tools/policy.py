@@ -18,7 +18,7 @@ def register_policy_tools(registry: ToolRegistry, rag: LocalKnowledgeRAG | None)
     async def handle_search_policy(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
         query = str(args.get("query") or "").strip()
         if rag:
-            return rag.search(query, top_k=3)
+            return await rag.asearch(query, top_k=3)
         return [{"title": "通用售后政策", "content": "本店支持 7 天无理由退换货，下单赠运费险；大额退款需人工审核。"}]
 
     registry.register(

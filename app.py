@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import time
 import xml.etree.ElementTree as ET
@@ -6,12 +7,12 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.agent import ALLOWED_MEMORY_SLOTS, CardPayload, LangGraphEcomAgent
-from src.agent.sandbox import redact_pii_text
+from src.agent.sandbox import redact_pii_obj, redact_pii_text
 from src.channels.base import ChannelAdapter
 from src.channels.mock_shop import MockShopAdapter
 from src.channels.wechat_crypto import WeChatCrypto, WeChatCryptoError
@@ -94,7 +95,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="微信小店智能客服 Agent (LangGraph v1.x)",
-    version="0.3.0",
+    version="0.4.0",
     lifespan=lifespan,
 )
 
@@ -110,10 +111,56 @@ wechat_crypto = (
 
 IP_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
 INDEX_HTML_PATH = BASE_DIR / "src" / "static" / "index.html"
+MAX_WEBHOOK_BODY_BYTES = 1024 * 1024  # 1 MiB
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+
+
+def _extract_admin_token(request: Request) -> str:
+    auth = (request.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    hdr = (request.headers.get("x-admin-token") or "").strip()
+    if hdr:
+        return hdr
+    return (request.query_params.get("token") or "").strip()
+
+
+def require_admin_access(request: Request) -> None:
+    """
+    保护管理台、买家模拟器、审批与排错接口：
+    - 本机直连（127.0.0.1 / ::1 且无反向代理/隧道转发头）免鉴权，保持本地开发零摩擦；
+    - 经由公网隧道（如 cpolar/ngrok/nginx）或非本机来源访问时：
+      - 若未配置 ADMIN_ACCESS_TOKEN -> 一律 403 拒绝（仅保留 /webhook/wechat 对外开放）；
+      - 若已配置 ADMIN_ACCESS_TOKEN -> 必须通过 Bearer / X-Admin-Token / ?token= 恒定时间验签。
+    """
+    client_host = (request.client.host if request.client else "") or ""
+    has_proxy_headers = any(
+        bool(request.headers.get(h))
+        for h in ("x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded")
+    )
+    if client_host in _LOCAL_HOSTS and not has_proxy_headers:
+        return
+
+    configured_token = settings.admin_access_token
+    if not configured_token:
+        raise HTTPException(
+            status_code=403,
+            detail="管理台与内部 API 仅限本机访问；如需公网远程访问请在 .env 中配置 ADMIN_ACCESS_TOKEN",
+        )
+    provided = _extract_admin_token(request)
+    if not provided or not hmac.compare_digest(provided, configured_token):
+        raise HTTPException(
+            status_code=401,
+            detail="未授权访问：缺少或无效的 ADMIN_ACCESS_TOKEN",
+        )
 
 
 def _check_rate_limit(client_ip: str) -> None:
     now = time.time()
+    if len(IP_BUCKETS) > 1000:
+        stale_ips = [ip for ip, dq in IP_BUCKETS.items() if not dq or now - dq[-1] > 120]
+        for ip in stale_ips:
+            del IP_BUCKETS[ip]
     bucket = IP_BUCKETS[client_ip]
     while bucket and now - bucket[0] > 60:
         bucket.popleft()
@@ -257,37 +304,37 @@ def _extract_wechat_kf_event(data: dict[str, Any]) -> tuple[str, str, str, str, 
 
 
 class BuyerSendRequest(BaseModel):
-    buyer_id: str = "buyer_demo_001"
-    message: str = ""
+    buyer_id: str = Field(default="buyer_demo_001", max_length=128)
+    message: str = Field(default="", max_length=2000)
     bypass_debounce: bool = False
     # 模拟买家端支持直接发送结构化商品/订单卡片或图片消息，与真实微信小店行为一致
-    card_type: str = ""  # "" | "product" | "order" | "image"
-    product_id: str = ""
-    order_id: str = ""
-    card_title: str = ""
-    pic_url: str = ""
-    vision_summary: str = ""
+    card_type: str = Field(default="", max_length=32)  # "" | "product" | "order" | "image"
+    product_id: str = Field(default="", max_length=64)
+    order_id: str = Field(default="", max_length=64)
+    card_title: str = Field(default="", max_length=200)
+    pic_url: str = Field(default="", max_length=1000)
+    vision_summary: str = Field(default="", max_length=500)
 
 
 class StaffReplyRequest(BaseModel):
-    message: str
+    message: str = Field(..., max_length=2000)
     auto_pause_ai: bool = True
 
 
 class StaffStateRequest(BaseModel):
-    state: str
-    reason: str = ""
+    state: str = Field(..., max_length=32)
+    reason: str = Field(default="", max_length=300)
     notify_buyer: bool = True
 
 
 class ApprovalDecisionRequest(BaseModel):
-    decision: str  # APPROVE | REJECT | ESCALATE
-    note: str = ""
+    decision: str = Field(..., max_length=32)  # APPROVE | REJECT | ESCALATE
+    note: str = Field(default="", max_length=300)
 
 
 class StaffRemarkRequest(BaseModel):
-    remark: str = ""
-    note: str = ""
+    remark: str = Field(default="", max_length=80)
+    note: str = Field(default="", max_length=300)
 
 
 class ResetSessionRequest(BaseModel):
@@ -295,25 +342,25 @@ class ResetSessionRequest(BaseModel):
 
 
 class MemorySlotRequest(BaseModel):
-    slot_key: str
-    value: str
+    slot_key: str = Field(..., max_length=64)
+    value: str = Field(..., max_length=200)
 
 
 # ---------------- Public & Webhook Endpoints ----------------
 
 
-@app.get("/", response_class=HTMLResponse)
+@app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_admin_access)])
 async def home() -> str:
     return INDEX_HTML_PATH.read_text(encoding="utf-8")
 
 
-@app.get("/health")
+@app.get("/health", dependencies=[Depends(require_admin_access)])
 async def health() -> dict[str, Any]:
     tools_desc = agent.registry.describe_extensions()
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "0.3.0",
+        "version": "0.4.0",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,
@@ -336,13 +383,13 @@ async def health() -> dict[str, Any]:
     }
 
 
-@app.get("/api/graph/mermaid", response_class=PlainTextResponse)
+@app.get("/api/graph/mermaid", response_class=PlainTextResponse, dependencies=[Depends(require_admin_access)])
 async def graph_mermaid() -> str:
     """实时导出当前编译后 LangGraph StateGraph 的 Mermaid 拓扑源码"""
     return agent.export_mermaid()
 
 
-@app.get("/api/tools")
+@app.get("/api/tools", dependencies=[Depends(require_admin_access)])
 async def list_tools() -> dict[str, Any]:
     """查看所有已注册的业务工具与未来预留扩展位"""
     return {"tools": agent.registry.describe_extensions()}
@@ -367,18 +414,23 @@ async def wechat_verify(
 @app.post("/webhook/wechat", response_class=PlainTextResponse)
 async def wechat_callback(
     request: Request,
+    signature: str = Query(default=""),
     msg_signature: str = Query(default=""),
     timestamp: str = Query(default=""),
     nonce: str = Query(default=""),
 ) -> str:
     """
     微信小店消息推送回调（POST）：
-    1. 支持安全模式 AES-256-CBC 验签与解密
+    1. 限制请求体大小（<=1MB）并强制执行安全模式 AES-256-CBC 验签与解密（禁止无签名/明文绕过）
     2. 提取文本、语音转文字与结构化商品/订单卡片
     3. 按 Event 分流，后台异步送入会话编排器与 LangGraph，5 秒内极速 ACK
     """
-    client_ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "unknown")
-    raw_body = (await request.body()).decode("utf-8", errors="replace")
+    client_ip = request.client.host if request.client else "unknown"
+    raw_bytes = await request.body()
+    if len(raw_bytes) > MAX_WEBHOOK_BODY_BYTES:
+        storage.add_event("webhook_body_too_large", client_ip, {"size": len(raw_bytes)})
+        raise HTTPException(status_code=413, detail="Webhook payload too large")
+    raw_body = raw_bytes.decode("utf-8", errors="replace")
 
     try:
         envelope = _parse_payload(raw_body)
@@ -392,17 +444,26 @@ async def wechat_callback(
             storage.add_event("webhook_crypto_missing", client_ip, {"hint": "收到密文但未配置 WECHAT_TOKEN / AES_KEY"})
             raise HTTPException(status_code=500, detail="WeChat crypto is not configured")
         try:
-            if msg_signature and not wechat_crypto.verify_msg_signature(
+            if not msg_signature or not wechat_crypto.verify_msg_signature(
                 msg_signature, timestamp, nonce, str(encrypted)
             ):
-                storage.add_event("webhook_msg_sig_failed", client_ip, {"msg_signature": msg_signature})
-                raise HTTPException(status_code=403, detail="Invalid WeChat msg_signature")
+                storage.add_event("webhook_msg_sig_failed", client_ip, {"has_sig": bool(msg_signature)})
+                raise HTTPException(status_code=403, detail="Invalid or missing WeChat msg_signature")
             decrypted_text = wechat_crypto.decrypt(str(encrypted))
             payload = _parse_payload(decrypted_text)
         except WeChatCryptoError as exc:
             storage.add_event("webhook_decrypt_error", client_ip, {"error": str(exc)})
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
+        if wechat_crypto:
+            # 若已配置 AES 密钥或处于 live 模式，必须加密回调，严禁明文绕过
+            if getattr(wechat_crypto, "aes_key", None) or settings.is_wechat_live:
+                storage.add_event("webhook_plaintext_rejected", client_ip, {"reason": "missing_encrypt_field"})
+                raise HTTPException(status_code=403, detail="Encrypted WeChat payload required")
+            # 纯 Token 明文模式也必须验签
+            if not signature or not wechat_crypto.verify_url_signature(signature, timestamp, nonce):
+                storage.add_event("webhook_sig_failed", client_ip, {"has_sig": bool(signature)})
+                raise HTTPException(status_code=403, detail="Invalid WeChat signature")
         payload = envelope
 
     event_name, buyer_id, text, msg_id, card = _extract_wechat_kf_event(payload)
@@ -436,9 +497,9 @@ async def wechat_callback(
 # ---------------- Buyer Simulator & Staff Workbench APIs ----------------
 
 
-@app.post("/api/buyer/send")
+@app.post("/api/buyer/send", dependencies=[Depends(require_admin_access)])
 async def buyer_send(payload: BuyerSendRequest, request: Request) -> dict[str, Any]:
-    client_ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "unknown")
+    client_ip = request.client.host if request.client else "unknown"
     _check_rate_limit(client_ip)
 
     card: CardPayload | None = None
@@ -456,10 +517,12 @@ async def buyer_send(payload: BuyerSendRequest, request: Request) -> dict[str, A
         if not text:
             text = f"🧾 [买家发送了订单卡片，订单号: {oid or '未携带'}] 请帮我查一下这笔订单的状态和物流。"
     elif payload.card_type == "image":
+        # 生产 LIVE 模式下拒绝客户端直接伪造 vision_summary，防止视觉提示注入
+        safe_vision_summary = "" if settings.is_wechat_live else payload.vision_summary.strip()
         card = CardPayload(
             card_type="image",
             pic_url=payload.pic_url.strip(),
-            vision_summary=payload.vision_summary.strip(),
+            vision_summary=safe_vision_summary,
         )
         if not text:
             text = "🖼️ [买家发送了一张图片] 请帮我看看这张图该怎么处理。"
@@ -476,7 +539,7 @@ async def buyer_send(payload: BuyerSendRequest, request: Request) -> dict[str, A
     )
 
 
-@app.get("/api/staff/sessions")
+@app.get("/api/staff/sessions", dependencies=[Depends(require_admin_access)])
 async def staff_list_sessions() -> dict[str, Any]:
     return {
         "engine": "langgraph",
@@ -493,9 +556,22 @@ async def staff_list_sessions() -> dict[str, Any]:
     }
 
 
-@app.get("/api/staff/sessions/{buyer_id}/messages")
+@app.get("/api/staff/sessions/{buyer_id}/messages", dependencies=[Depends(require_admin_access)])
 async def staff_get_messages(buyer_id: str) -> dict[str, Any]:
-    session = storage.ensure_session(buyer_id)
+    # 纯只读查询：不在 GET 中自动创建幽灵会话
+    session = storage.get_session(buyer_id)
+    if session is None:
+        session = {
+            "buyer_id": buyer_id,
+            "channel": "web_sim",
+            "state": STATE_AI_ACTIVE,
+            "handoff_reason": "",
+            "unread_count": 0,
+            "remark": "",
+            "note": "",
+            "thread_epoch": 1,
+            "exists": False,
+        }
     return {
         "session": session,
         "messages": storage.list_messages(buyer_id, limit=100),
@@ -503,7 +579,7 @@ async def staff_get_messages(buyer_id: str) -> dict[str, Any]:
     }
 
 
-@app.get("/api/staff/sessions/{buyer_id}/memories")
+@app.get("/api/staff/sessions/{buyer_id}/memories", dependencies=[Depends(require_admin_access)])
 async def staff_list_memories(buyer_id: str) -> dict[str, Any]:
     return {
         "buyer_id": buyer_id,
@@ -512,25 +588,30 @@ async def staff_list_memories(buyer_id: str) -> dict[str, Any]:
     }
 
 
-@app.post("/api/staff/sessions/{buyer_id}/memories")
+@app.post("/api/staff/sessions/{buyer_id}/memories", dependencies=[Depends(require_admin_access)])
 async def staff_put_memory(buyer_id: str, payload: MemorySlotRequest) -> dict[str, Any]:
     if payload.slot_key not in ALLOWED_MEMORY_SLOTS:
         raise HTTPException(status_code=400, detail=f"不允许的槽位键，仅支持：{list(ALLOWED_MEMORY_SLOTS.keys())}")
-    saved = agent.memory_store.put_slot(buyer_id, payload.slot_key, payload.value, source="staff")
+    saved = agent.memory_store.put_slot(
+        buyer_id, payload.slot_key, payload.value, source="staff", strict_len=True
+    )
     if saved is None:
-        raise HTTPException(status_code=400, detail="记忆内容为空或包含高敏隐私(PII)，已被隐私护栏拦截")
+        raise HTTPException(
+            status_code=400,
+            detail="记忆内容为空、超长(>80字)、包含提示词注入指令或高敏隐私(PII)，已被安全护栏拦截",
+        )
     storage.add_event("memory_updated_by_staff", buyer_id, {"slot_key": payload.slot_key, "value": saved["value"]})
     return {"status": "ok", "memory": saved}
 
 
-@app.delete("/api/staff/sessions/{buyer_id}/memories/{slot_key}")
+@app.delete("/api/staff/sessions/{buyer_id}/memories/{slot_key}", dependencies=[Depends(require_admin_access)])
 async def staff_delete_memory(buyer_id: str, slot_key: str) -> dict[str, Any]:
     deleted = agent.memory_store.delete_slot(buyer_id, slot_key)
     storage.add_event("memory_deleted_by_staff", buyer_id, {"slot_key": slot_key, "deleted": deleted})
     return {"status": "ok", "deleted": deleted}
 
 
-@app.post("/api/staff/sessions/{buyer_id}/reply")
+@app.post("/api/staff/sessions/{buyer_id}/reply", dependencies=[Depends(require_admin_access)])
 async def staff_reply(buyer_id: str, payload: StaffReplyRequest) -> dict[str, Any]:
     text = payload.message.strip()
     if not text:
@@ -540,7 +621,7 @@ async def staff_reply(buyer_id: str, payload: StaffReplyRequest) -> dict[str, An
     return {"status": "ok", "message": msg, "session": session}
 
 
-@app.post("/api/staff/sessions/{buyer_id}/state")
+@app.post("/api/staff/sessions/{buyer_id}/state", dependencies=[Depends(require_admin_access)])
 async def staff_set_state(buyer_id: str, payload: StaffStateRequest) -> dict[str, Any]:
     if payload.state not in (STATE_AI_ACTIVE, STATE_HUMAN_HANDOFF, STATE_WAITING_APPROVAL):
         raise HTTPException(status_code=400, detail=f"非法会话状态: {payload.state}")
@@ -550,7 +631,7 @@ async def staff_set_state(buyer_id: str, payload: StaffStateRequest) -> dict[str
     return {"status": "ok", "session": session}
 
 
-@app.post("/api/staff/sessions/{buyer_id}/reset")
+@app.post("/api/staff/sessions/{buyer_id}/reset", dependencies=[Depends(require_admin_access)])
 async def staff_reset_session(
     buyer_id: str,
     payload: ResetSessionRequest | None = Body(default=None),
@@ -561,7 +642,7 @@ async def staff_reset_session(
     return {"status": "ok", **res}
 
 
-@app.post("/api/staff/sessions/{buyer_id}/remark")
+@app.post("/api/staff/sessions/{buyer_id}/remark", dependencies=[Depends(require_admin_access)])
 async def staff_update_remark(buyer_id: str, payload: StaffRemarkRequest) -> dict[str, Any]:
     """设置/修改客户备注名与备注信息"""
     session = storage.update_session_remark(buyer_id, payload.remark, payload.note)
@@ -573,7 +654,7 @@ async def staff_update_remark(buyer_id: str, payload: StaffRemarkRequest) -> dic
     return {"status": "ok", "session": session}
 
 
-@app.post("/api/staff/approvals/{approval_id}/decide")
+@app.post("/api/staff/approvals/{approval_id}/decide", dependencies=[Depends(require_admin_access)])
 async def staff_decide_approval(approval_id: int, payload: ApprovalDecisionRequest) -> dict[str, Any]:
     decision = payload.decision.upper()
     if decision not in ("APPROVE", "REJECT", "ESCALATE"):
@@ -585,7 +666,7 @@ async def staff_decide_approval(approval_id: int, payload: ApprovalDecisionReque
     return {"status": "ok", "approval": updated}
 
 
-@app.get("/api/events")
+@app.get("/api/events", dependencies=[Depends(require_admin_access)])
 async def api_events() -> dict[str, Any]:
     return {"events": storage.list_events(limit=40)}
 
@@ -632,14 +713,14 @@ def _format_debug_snapshot(
     return "\n".join(lines)
 
 
-@app.get("/api/debug/message/{msg_id}")
+@app.get("/api/debug/message/{msg_id}", dependencies=[Depends(require_admin_access)])
 async def debug_message_snapshot(msg_id: int) -> dict[str, Any]:
     """按单条消息 ID 导出脱敏排错快照（含前后上下文、LangGraph 节点轨迹、工具入参/出参、长期记忆）"""
     msg = storage.get_message(msg_id)
     if not msg:
         raise HTTPException(status_code=404, detail=f"消息 #{msg_id} 不存在")
     buyer_id = str(msg["buyer_id"])
-    session = storage.ensure_session(buyer_id)
+    session = storage.get_session(buyer_id) or {"buyer_id": buyer_id, "channel": "web_sim", "state": STATE_AI_ACTIVE, "thread_epoch": 1}
     ctx_msgs = storage.list_messages_around(buyer_id, msg_id, before=4, after=2)
     memories = agent.memory_store.list_buyer_memories(buyer_id, include_expired=False)
     copy_text = _format_debug_snapshot(
@@ -648,23 +729,28 @@ async def debug_message_snapshot(msg_id: int) -> dict[str, Any]:
         memories=memories,
         focus_msg_id=msg_id,
     )
+    safe_msg, _ = redact_pii_obj(msg)
+    safe_ctx, _ = redact_pii_obj(ctx_msgs)
+    safe_mems, _ = redact_pii_obj(memories)
     return {
         "msg_id": msg_id,
         "buyer_id_masked": _mask_buyer_id(buyer_id),
         "remark": session.get("remark", ""),
         "state": session.get("state", ""),
         "handoff_reason": session.get("handoff_reason", ""),
-        "message": msg,
-        "context_messages": ctx_msgs,
-        "memories": memories,
+        "message": safe_msg,
+        "context_messages": safe_ctx,
+        "memories": safe_mems,
         "copy_text": copy_text,
     }
 
 
-@app.get("/api/debug/session/{buyer_id}/snapshot")
+@app.get("/api/debug/session/{buyer_id}/snapshot", dependencies=[Depends(require_admin_access)])
 async def debug_session_snapshot(buyer_id: str, limit: int = Query(default=12, ge=1, le=30)) -> dict[str, Any]:
     """导出指定会话最近 N 条消息的完整脱敏排错快照"""
-    session = storage.ensure_session(buyer_id)
+    session = storage.get_session(buyer_id)
+    if not session:
+        raise HTTPException(status_code=404, detail=f"会话 {buyer_id} 不存在")
     msgs = storage.list_messages(buyer_id, limit=limit)
     memories = agent.memory_store.list_buyer_memories(buyer_id, include_expired=False)
     copy_text = _format_debug_snapshot(

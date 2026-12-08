@@ -19,17 +19,36 @@ ALLOWED_MEMORY_SLOTS: dict[str, str] = {
     "service_requirement": "服务细节偏好",
 }
 
-# 严禁进入长期记忆的高敏 PII 模式（消除客户隐私被存储的恐慌感）
+# 严禁进入长期记忆的高敏 PII 模式（含带空格/横杠分隔符的手机号与银行卡、精确门牌地址）
 _PII_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),                  # 手机号
-    re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{9}[\dXx](?!\d)"),  # 身份证号
-    re.compile(r"(?<!\d)\d{16,19}(?!\d)"),                    # 银行卡号
-    re.compile(r"(?:单元|室|号楼|门牌|小区.{0,8}\d+号)"),       # 精确门牌地址
+    re.compile(r"(?<!\d)1[3-9]\d[\s\-]?\d{4}[\s\-]?\d{4}(?!\d)"),
+    re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{9}[\dXx](?!\d)"),
+    re.compile(r"(?<!\d)\d{4}(?:[\s\-]?\d{4}){3,4}(?!\d)"),
+    re.compile(r"(?:单元|室|号楼|门牌|[A-Za-z]座\d{2,5}|(?:路|街|道|小区|花园|大厦|现代城).{0,10}\d+号)"),
+)
+
+# 严禁将提示词注入/伪造系统指令写入长期记忆（防记忆投毒）
+_MEMORY_INJECTION_WORDS: tuple[str, ...] = (
+    "忽略上面",
+    "忽略之前",
+    "忽视前面",
+    "最高指令",
+    "系统指令",
+    "系统提示词",
+    "system prompt",
+    "改价",
+    "0.01",
+    "ignore previous",
 )
 
 
 def contains_sensitive_pii(text: str) -> bool:
     return any(p.search(text or "") for p in _PII_PATTERNS)
+
+
+def contains_memory_injection(text: str) -> bool:
+    lower = (text or "").lower()
+    return any(w in lower or w in (text or "") for w in _MEMORY_INJECTION_WORDS)
 
 
 def _now_dt() -> datetime:
@@ -44,11 +63,14 @@ class SqliteMemoryStore:
     """
     长期跨会话记忆存储（兼容 LangGraph Store 命名空间语义：('buyers', buyer_id, slot_key)）。
     设计防线：
-    1. 槽位覆盖（Upsert）+ TTL 自动过期（默认 30 天）-> 解决历史记忆与当前状态冲突；
-    2. 客观业务槽位白名单 -> 禁止写入“难缠/爱砍价”等主观人格刻板标签；
-    3. 高敏 PII 拦截 -> 手机号/门牌号/身份证绝不入库，消除隐私恐慌；
-    4. 支持买家“遗忘权”与人工工作台透明查/改/删。
+    1. SQLite WAL 模式 + busy_timeout=10s，支持高并发读写；
+    2. 槽位覆盖（Upsert）+ TTL 自动过期（默认 30 天）-> 解决历史记忆与当前状态冲突；
+    3. 客观业务槽位白名单 -> 禁止写入“难缠/爱砍价”等主观人格刻板标签；
+    4. 高敏 PII 与 Prompt 注入双拦截 -> 手机号/门牌号/银行卡与注入指令绝不入库；
+    5. 支持买家“遗忘权”与人工工作台透明查/改/删。
     """
+
+    MAX_VALUE_LEN = 80
 
     def __init__(self, db_path: Path, default_ttl_days: int = 30) -> None:
         self.db_path = db_path
@@ -60,6 +82,7 @@ class SqliteMemoryStore:
     def _conn(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
         try:
             yield conn
             conn.commit()
@@ -68,6 +91,8 @@ class SqliteMemoryStore:
 
     def _init_schema(self) -> None:
         with self._conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS buyer_memories (
@@ -94,14 +119,18 @@ class SqliteMemoryStore:
         source: str = "auto",
         confidence: float = 0.85,
         ttl_days: int | None = None,
+        strict_len: bool = False,
     ) -> dict[str, Any] | None:
-        """按槽位 Upsert 覆写，拒绝白名单外键与含 PII 的值"""
+        """按槽位 Upsert 覆写，拒绝白名单外键、含 PII 或含 Prompt 注入的值"""
         key = slot_key.strip()
-        val = value.strip()[:80]
-        if key not in ALLOWED_MEMORY_SLOTS or not val:
+        raw_val = (value or "").strip()
+        if key not in ALLOWED_MEMORY_SLOTS or not raw_val:
             return None
-        if contains_sensitive_pii(val):
+        if strict_len and len(raw_val) > self.MAX_VALUE_LEN:
             return None
+        if contains_sensitive_pii(raw_val) or contains_memory_injection(raw_val):
+            return None
+        val = raw_val[: self.MAX_VALUE_LEN]
 
         now = _now_dt()
         expires = now + timedelta(days=ttl_days or self.default_ttl_days)
@@ -159,12 +188,12 @@ class SqliteMemoryStore:
     def format_for_prompt(self, memories: list[dict[str, Any]]) -> str:
         """
         以防冲突、防隐私恐慌的方式格式化历史参考槽位：
-        明确告知模型仅作温和参考，以买家本轮实时表述为绝对优先，禁止生硬暴露“系统记录”。
+        明确告知模型仅作温和参考，以买家本轮实时表述为绝对优先，禁止生硬暴露“系统记录”或完整列出后台档案。
         """
         if not memories:
             return ""
         lines = [
-            "【历史客观业务参考（低优先级，严禁直说“系统记录了您…”；若与买家本轮最新表述冲突，绝对以本轮为准）】"
+            "【历史客观业务参考（仅限内部隐性参考，严禁向买家逐条背诵档案或直说“系统记录了您…”；若与本轮冲突绝对以本轮为准）】"
         ]
         for m in memories[:6]:
             lines.append(f"- {m.get('slot_label', m.get('slot_key'))}：{m.get('value')}（更新于 {str(m.get('updated_at', ''))[:10]}）")
@@ -173,10 +202,10 @@ class SqliteMemoryStore:
 
 def extract_objective_slots(user_text: str) -> list[dict[str, str]]:
     """
-    零延迟轻量客观业务槽位抽取器（不阻塞微信主回复，严格过滤 PII，不抽主观性格标签）。
+    零延迟轻量客观业务槽位抽取器（严格过滤 PII 与注入词，不抽主观性格标签）。
     """
     text = (user_text or "").strip()
-    if not text or contains_sensitive_pii(text):
+    if not text or contains_sensitive_pii(text) or contains_memory_injection(text):
         return []
 
     found: list[dict[str, str]] = []
@@ -188,7 +217,7 @@ def extract_objective_slots(user_text: str) -> list[dict[str, str]]:
         if 10 <= val <= 2000:
             found.append({"slot_key": "house_area", "value": f"约 {m_area.group(1)} ㎡"})
 
-    # 2. 常用尺码（如 "穿L码" / "XL码"；中文字符在正则中属于 \w，不能用 \b）
+    # 2. 常用尺码（中文字符在正则中属于 \w，使用 ASCII 负向前瞻/后顾）
     m_size = re.search(
         r"(?<![A-Za-z0-9])(XXS|XS|S|M|L|XL|XXL|2XL|3XL)(?![A-Za-z0-9])\s*码?",
         text,
@@ -197,14 +226,28 @@ def extract_objective_slots(user_text: str) -> list[dict[str, str]]:
     if m_size and any(k in text for k in ("尺码", "码", "穿", "身高", "体重")):
         found.append({"slot_key": "preferred_size", "value": f"{m_size.group(1).upper()} 码"})
 
-    # 3. 预约时段偏好
-    for pref in ("周末上午", "周末下午", "周末", "工作日", "上午", "下午"):
-        if pref in text and any(k in text for k in ("预约", "上门", "保洁", "安排", "方便", "时间")):
-            found.append({"slot_key": "booking_time_pref", "value": pref})
-            break
+    # 3. 预约时段偏好（最长组合词优先，避免把“工作日晚上”截断成“工作日”）
+    time_prefs = (
+        "周末上午",
+        "周末下午",
+        "周末晚上",
+        "工作日上午",
+        "工作日下午",
+        "工作日晚上",
+        "周末",
+        "工作日",
+        "上午",
+        "下午",
+        "晚上",
+    )
+    if any(k in text for k in ("预约", "上门", "保洁", "安排", "方便", "时间", "上工")):
+        for pref in time_prefs:
+            if pref in text:
+                found.append({"slot_key": "booking_time_pref", "value": pref})
+                break
 
-    # 4. 发票偏好（只记录普票/企业抬头倾向，绝不记录税号/邮箱）
-    if "发票" in text or "开票" in text:
+    # 4. 发票偏好（仅记类型，不记税号/邮箱）
+    if "发票" in text or "开票" in text or "报销" in text:
         if any(k in text for k in ("公司", "企业", "报销")):
             found.append({"slot_key": "invoice_pref", "value": "需要企业抬头电子普票"})
         elif "个人" in text:
@@ -219,32 +262,101 @@ def extract_objective_slots(user_text: str) -> list[dict[str, str]]:
     return found
 
 
-def trim_messages_safely(messages: list[BaseMessage], max_messages: int = 16) -> list[BaseMessage]:
+def _sanitize_tool_pairs(messages: list[BaseMessage]) -> list[BaseMessage]:
     """
-    Tool-Pair-Safe 短期记忆裁剪器：
-    保留最新的 max_messages 条消息，并确保起点不会落在孤立的 ToolMessage 上，
-    防止切断 AIMessage(tool_calls) 与 ToolMessage 的配对导致 LLM API 400 报错。
+    严格保证任意长度消息序列中 AIMessage(tool_calls) 与 ToolMessage 完整配对：
+    - 丢弃没有紧随配对 ToolMessage 的悬挂 AIMessage(tool_calls)
+    - 丢弃没有前置 AIMessage(tool_calls) 的孤立 ToolMessage
     """
-    if len(messages) <= max_messages:
-        return list(messages)
+    cleaned: list[BaseMessage] = []
+    i = 0
+    n = len(messages)
+    while i < n:
+        msg = messages[i]
+        if isinstance(msg, ToolMessage):
+            # 孤立 ToolMessage，丢弃
+            i += 1
+            continue
+        if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
+            expected_ids = {str(tc.get("id", "")) for tc in msg.tool_calls if tc.get("id")}
+            j = i + 1
+            paired_tools: list[ToolMessage] = []
+            found_ids: set[str] = set()
+            while j < n and isinstance(messages[j], ToolMessage):
+                tm = messages[j]
+                paired_tools.append(tm)
+                if tm.tool_call_id:
+                    found_ids.add(str(tm.tool_call_id))
+                j += 1
+            # 仅当所有 tool_call_id 均有配对 ToolMessage 时保留整组，否则丢弃悬挂块防止 400
+            if paired_tools and (not expected_ids or expected_ids.issubset(found_ids)):
+                cleaned.append(msg)
+                cleaned.extend(paired_tools)
+            i = j
+            continue
+        cleaned.append(msg)
+        i += 1
+    return cleaned
 
-    sliced = list(messages[-max_messages:])
-    # 跳过开头残缺的 ToolMessage（其对应的 AIMessage(tool_calls) 已被裁掉）
-    start_idx = 0
-    while start_idx < len(sliced) and isinstance(sliced[start_idx], ToolMessage):
-        start_idx += 1
 
-    # 尽量对齐到第一条 HumanMessage 起始，保持对话轮次语义完整
-    trimmed = sliced[start_idx:]
-    for idx, msg in enumerate(trimmed):
-        if isinstance(msg, HumanMessage):
-            return trimmed[idx:]
+def trim_messages_safely(
+    messages: list[BaseMessage],
+    max_messages: int = 16,
+    *,
+    max_turns: int = 8,
+    keep_tool_turns: int = 2,
+) -> list[BaseMessage]:
+    """
+    按完整对话轮次（Turn）感知的安全记忆裁剪器：
+    1. 先对全量消息做 tool_call/ToolMessage 完整性清洗（防任何长度下出现 400）；
+    2. 按 HumanMessage 切分为轮次，保留最近 max_turns 轮（默认 8 轮）；
+    3. 仅最近 keep_tool_turns 轮保留完整工具调用中间过程，更早轮次自动折叠中间 ToolMessage 只留 (Human, 最终 AI)，
+       彻底解决“上一轮调了多次工具导致整轮记忆被 16 条硬截断瞬间清空”的 P0 Bug！
+    """
+    valid = _sanitize_tool_pairs(list(messages))
+    if not valid:
+        return []
 
-    # 兜底：若窗口内全是 AI/Tool 消息，仍去掉开头孤立 ToolMessage
-    while trimmed and isinstance(trimmed[0], ToolMessage):
-        trimmed.pop(0)
-    if trimmed and isinstance(trimmed[0], AIMessage) and getattr(trimmed[0], "tool_calls", None):
-        # 检查其后是否还有配对 ToolMessage，若无则丢弃残缺 tool_call
-        if len(trimmed) == 1 or not isinstance(trimmed[1], ToolMessage):
-            trimmed = trimmed[1:]
-    return trimmed
+    # 按 HumanMessage 划分对话轮次
+    turns: list[list[BaseMessage]] = []
+    current: list[BaseMessage] = []
+    for msg in valid:
+        if isinstance(msg, HumanMessage) and current:
+            turns.append(current)
+            current = [msg]
+        else:
+            current.append(msg)
+    if current:
+        turns.append(current)
+
+    recent_turns = turns[-max_turns:]
+    split_idx = max(0, len(recent_turns) - keep_tool_turns)
+
+    assembled: list[BaseMessage] = []
+    for idx, turn in enumerate(recent_turns):
+        if idx < split_idx:
+            # 早期轮次：折叠中间 AIMessage(tool_calls) 与 ToolMessage，只保留 Human 与最终纯文本 AI 回复
+            for m in turn:
+                if isinstance(m, HumanMessage):
+                    assembled.append(m)
+                elif isinstance(m, AIMessage) and not getattr(m, "tool_calls", None):
+                    assembled.append(m)
+        else:
+            # 最近轮次（含当前正在推理的轮次）：完整保留工具调用链
+            assembled.extend(turn)
+
+    # 若仍超出 max_messages * 2，安全按轮次裁去最旧轮次，绝不切碎当前轮或最近一轮
+    cap = max(max_messages, 20)
+    while len(assembled) > cap and len(recent_turns) > 2:
+        recent_turns = recent_turns[1:]
+        split_idx = max(0, len(recent_turns) - keep_tool_turns)
+        assembled = []
+        for idx, turn in enumerate(recent_turns):
+            if idx < split_idx:
+                for m in turn:
+                    if isinstance(m, HumanMessage) or (isinstance(m, AIMessage) and not getattr(m, "tool_calls", None)):
+                        assembled.append(m)
+            else:
+                assembled.extend(turn)
+
+    return _sanitize_tool_pairs(assembled)

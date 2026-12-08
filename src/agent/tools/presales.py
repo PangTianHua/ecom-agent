@@ -65,7 +65,7 @@ def register_presales_tools(registry: ToolRegistry, adapter: ChannelAdapter) -> 
     registry.register(
         ToolSpec(
             name="list_products",
-            description="获取当前微信小店在售商品列表，包含商品ID、标题、实时售价与基础库存。",
+            description="获取当前微信小店在售商品列表，返回结果已包含商品ID、标题、实时售价与各规格实时库存（信息已完整时无需再重复调用 get_product_stock）。",
             domain=ToolDomain.PRESALES,
             permission=PermissionLevel.L0_READ_PUBLIC,
             args_schema=EmptyArgs,

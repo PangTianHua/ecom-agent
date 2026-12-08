@@ -25,7 +25,9 @@ class Settings:
     wechat_token: str
     wechat_encoding_aes_key: str
     debounce_seconds: float
+    # 入口安全限流与管理台远程访问鉴权
     rate_limit_per_min: int
+    admin_access_token: str
     llm_provider: str
     llm_base_url: str
     llm_api_key: str
@@ -97,6 +99,7 @@ def load_settings() -> Settings:
         wechat_encoding_aes_key=os.getenv("WECHAT_ENCODING_AES_KEY", "").strip(),
         debounce_seconds=float(os.getenv("DEBOUNCE_SECONDS", "2.0")),
         rate_limit_per_min=int(os.getenv("RATE_LIMIT_PER_MIN", "60")),
+        admin_access_token=os.getenv("ADMIN_ACCESS_TOKEN", "").strip(),
         llm_provider=os.getenv("LLM_PROVIDER", "minimax").strip(),
         llm_base_url=os.getenv("LLM_BASE_URL", "https://api.minimax.cn/v1").strip(),
         llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
