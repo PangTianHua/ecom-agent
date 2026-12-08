@@ -142,6 +142,12 @@ class SessionOrchestrator:
                 self.storage.set_session_state(buyer_id, STATE_AI_ACTIVE, "")
                 self.storage.clear_unread(buyer_id)
                 self.storage.add_event("ai_resumed_by_buyer", buyer_id, {"channel": channel, "text": text})
+                try:
+                    await self.agent.inject_ai_resumed_marker(
+                        thread_id=self.storage.get_thread_id(buyer_id), source="buyer"
+                    )
+                except Exception:
+                    pass
                 welcome_back = "已为您重新开启智能客服小助手，请问有什么可以帮您？如需再次转人工，随时回复「转人工」即可。"
                 await self._deliver_reply(buyer_id, "ai", welcome_back, channel=channel, model="state_machine")
                 return {"status": "ai_resumed_by_buyer", "state": STATE_AI_ACTIVE}
@@ -410,15 +416,22 @@ class SessionOrchestrator:
             self.storage.clear_unread(buyer_id)
         self.storage.add_event("state_changed", buyer_id, {"state": state, "reason": reason, "prev_state": prev_state})
 
-        if notify_buyer and prev_state != STATE_AI_ACTIVE and state == STATE_AI_ACTIVE:
-            notice = "人工客服已结束本次接待，已为您重新切换回智能客服小助手，随时可以继续咨询哦。"
-            await self._deliver_reply(
-                buyer_id=buyer_id,
-                role="ai",
-                text=notice,
-                channel=prev["channel"],
-                model="state_machine",
-            )
+        if prev_state != STATE_AI_ACTIVE and state == STATE_AI_ACTIVE:
+            try:
+                await self.agent.inject_ai_resumed_marker(
+                    thread_id=self.storage.get_thread_id(buyer_id), source="staff"
+                )
+            except Exception:
+                pass
+            if notify_buyer:
+                notice = "人工客服已结束本次接待，已为您重新切换回智能客服小助手，随时可以继续咨询哦。"
+                await self._deliver_reply(
+                    buyer_id=buyer_id,
+                    role="ai",
+                    text=notice,
+                    channel=prev["channel"],
+                    model="state_machine",
+                )
         return updated
 
     def reset_session(self, buyer_id: str, *, clear_long_term: bool = False) -> dict[str, Any]:

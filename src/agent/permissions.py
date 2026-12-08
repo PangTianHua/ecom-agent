@@ -304,14 +304,43 @@ class PermissionPolicyEngine:
             reason="权限校验通过",
         )
 
-    def validate_output_compliance(self, reply: str, tool_audit_log: list[dict[str, Any]]) -> str:
-        """输出合规后置检查：防系统提示词泄露，防未付款订单说成已付款"""
+    # 未真正调用 escalate_to_human 时，严禁 AI 在正文里“空口谎称已转人工”导致买家空等、后台不响铃
+    FAKE_HANDOFF_PATTERNS: tuple[str, ...] = (
+        "已经转人工",
+        "已转人工",
+        "已为您转接人工",
+        "已为您转人工",
+        "已转接人工",
+        "人工客服正在为您",
+        "人工客服正在帮您",
+        "人工同事正在为您",
+        "由人工同事跟您",
+        "人工同事会跟您",
+        "人工同事稍后",
+        "人工客服稍后",
+        "人工客服会尽快联系",
+    )
+
+    def validate_output_compliance(
+        self,
+        reply: str,
+        tool_audit_log: list[dict[str, Any]],
+        *,
+        handoff_reason: str = "",
+    ) -> tuple[str, bool]:
+        """
+        输出合规后置检查：
+        1. 防系统提示词泄露
+        2. 防未付款订单（status_code=10 / is_paid=false）说成已付款
+        3. 防「空口谎称已转人工（Fake Handoff）」：未真正触发转人工时自动剔除虚假人工承诺并替换为诚实引导
+        返回: (合规回复文本, 是否触发了假转人工纠偏)
+        """
         if not reply:
-            return reply
+            return reply, False
 
         leak_markers = ("核心工作原则：", "SYSTEM_PROMPT", "【当前场景：", "【历史客观业务参考")
         if any(m in reply for m in leak_markers):
-            return "您好，请问您想咨询店铺的哪款商品、订单物流或售后服务呢？我可以为您实时查询。"
+            return "您好，请问您想咨询店铺的哪款商品、订单物流或售后服务呢？我可以为您实时查询。", False
 
         has_unpaid_only = False
         for item in tool_audit_log:
@@ -320,6 +349,29 @@ class PermissionPolicyEngine:
                 if '"is_paid": false' in preview.lower() and '"is_paid": true' not in preview.lower():
                     has_unpaid_only = True
         if has_unpaid_only and any(w in reply for w in ("已付款成功", "您已经付款", "为您办理退款")):
-            return "为您核实到该笔订单当前处于「待付款」状态，尚未扣款成功，无需申请退款；您可以直接继续支付或在订单页取消订单哦。"
+            return "为您核实到该笔订单当前处于「待付款」状态，尚未扣款成功，无需申请退款；您可以直接继续支付或在订单页取消订单哦。", False
 
-        return reply
+        # 3. 拦截「空口谎称已转人工」：未触发真实 handoff 时，剔除含虚假转人工承诺的段落并替换为诚实提示
+        if not handoff_reason and any(p in reply for p in self.FAKE_HANDOFF_PATTERNS):
+            kept_paragraphs: list[str] = []
+            for para in reply.split("\n"):
+                stripped = para.strip()
+                if not stripped:
+                    continue
+                if any(p in stripped for p in self.FAKE_HANDOFF_PATTERNS):
+                    # 若同一段里还有前面的正常句子，只删含假转人工的句子
+                    kept_sents = [
+                        s for s in re.split(r"(?<=[。！？~～])", stripped)
+                        if s.strip() and not any(p in s for p in self.FAKE_HANDOFF_PATTERNS)
+                    ]
+                    if kept_sents:
+                        kept_paragraphs.append("".join(kept_sents).strip())
+                else:
+                    kept_paragraphs.append(stripped)
+
+            honest_tail = "（提示：当前仍由智能客服为您服务，如需人工客服为您核算专属报价或安排加急排期，请直接回复「转人工」，我立刻通知人工同事介入哦～）"
+            cleaned = "\n\n".join(kept_paragraphs).strip()
+            final = f"{cleaned}\n\n{honest_tail}" if cleaned else honest_tail
+            return final, True
+
+        return reply, False
