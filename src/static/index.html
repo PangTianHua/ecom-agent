@@ -97,6 +97,7 @@
             <span style="font-size:12px;">买家ID:</span>
             <input id="buyerIdInput" value="buyer_demo_001" style="width:140px;padding:4px 8px;" onchange="loadBuyerMessages()" />
             <span id="buyerStateTag" class="tag AI_ACTIVE">AI_ACTIVE</span>
+            <button class="btn" onclick="resetSession(document.getElementById('buyerIdInput').value.trim() || 'buyer_demo_001')">归档并重置(新客户)</button>
           </span>
         </h2>
         <div id="buyerChat" class="chat-box"></div>
@@ -131,8 +132,10 @@
         <h2>
           <span id="staffHeader">请选择左侧会话</span>
           <span class="row">
+            <button class="btn" onclick="editSessionRemark()">备注客户</button>
             <button class="btn danger" onclick="changeSessionState('HUMAN_HANDOFF')">手动接管(暂停AI)</button>
             <button class="btn ok" onclick="changeSessionState('AI_ACTIVE')">恢复AI托管</button>
+            <button class="btn" onclick="resetSession(selectedStaffBuyer)">归档并重置(新客户)</button>
           </span>
         </h2>
         <div id="staffReason" class="hint"></div>
@@ -159,10 +162,22 @@
   <script>
     let currentTab = 'buyer';
     let selectedStaffBuyer = '';
+    let sessionsById = {};
     let soundEnabled = true;
     let lastAlertSignature = '';
     let firstAlertBuyerId = '';
     const BASE_TITLE = '微信小店智能客服 Agent · Phase 2 双视角工作台';
+
+    function escapeHtml(str) {
+      return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function displayBuyerName(session) {
+      if (!session) return '';
+      if (session.remark && session.remark.trim()) return session.remark.trim();
+      const id = session.buyer_id || '';
+      return id.length > 14 ? id.slice(0, 14) + '…' : id;
+    }
 
     function toggleSound() {
       soundEnabled = !soundEnabled;
@@ -312,7 +327,8 @@
       if (totalAlertCount > 0) {
         const parts = [];
         if (handoffSessions.length > 0) {
-          parts.push(`${handoffSessions.length} 个会话已转人工接管（${handoffSessions[0].handoff_reason || '等待人工回复'}）`);
+          const who = displayBuyerName(handoffSessions[0]);
+          parts.push(`${handoffSessions.length} 个会话已转人工接管（${who}：${handoffSessions[0].handoff_reason || '等待人工回复'}）`);
         }
         if (data.pending_approvals.length > 0) {
           parts.push(`${data.pending_approvals.length} 笔高危退款待人工审批`);
@@ -334,6 +350,9 @@
         lastAlertSignature = 'none';
       }
 
+      sessionsById = {};
+      data.sessions.forEach(s => { sessionsById[s.buyer_id] = s; });
+
       // 会话列表排序：人工接管/审批中/有未读的置顶，其余按最新时间倒序
       const sortedSessions = [...data.sessions].sort((a, b) => {
         const pa = (a.state !== 'AI_ACTIVE' ? 2 : 0) + (a.unread_count > 0 ? 1 : 0);
@@ -350,16 +369,19 @@
         listEl.innerHTML = sortedSessions.map(s => {
           const needsHuman = s.state !== 'AI_ACTIVE' || s.unread_count > 0;
           const chTag = s.channel === 'wechat' ? '微信' : '模拟';
+          const titleText = escapeHtml(displayBuyerName(s));
+          const subId = s.remark ? `<div style="font-size:11px;color:#64748b;margin-top:2px;">ID: ${escapeHtml(s.buyer_id.slice(0, 16))}${s.buyer_id.length > 16 ? '…' : ''}${s.note ? ' · ' + escapeHtml(s.note) : ''}</div>` : '';
           return `
           <div class="session-item ${s.buyer_id === selectedStaffBuyer ? 'active' : ''} ${needsHuman ? 'needs-human' : ''}" onclick="selectStaffBuyer('${s.buyer_id}')">
             <div class="row" style="justify-content:space-between;">
-              <strong>[${chTag}] ${s.buyer_id.slice(0, 14)}${s.buyer_id.length > 14 ? '…' : ''}</strong>
+              <strong>[${chTag}] ${titleText}</strong>
               <span class="row" style="gap:4px;">
                 ${s.unread_count > 0 ? `<span class="unread-dot">${s.unread_count}</span>` : ''}
                 <span class="tag ${s.state}">${stateLabel(s.state)}</span>
               </span>
             </div>
-            <div class="session-preview">${(s.last_message || '暂无消息').replace(/</g, '&lt;')}</div>
+            ${subId}
+            <div class="session-preview">${escapeHtml(s.last_message || '暂无消息')}</div>
           </div>
         `;
         }).join('');
@@ -389,8 +411,12 @@
       if (selectedStaffBuyer) {
         const msgRes = await fetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/messages');
         const msgData = await msgRes.json();
-        document.getElementById('staffHeader').textContent = `当前会话：${selectedStaffBuyer} (${stateLabel(msgData.session.state)})`;
-        document.getElementById('staffReason').textContent = msgData.session.handoff_reason ? `触发原因：${msgData.session.handoff_reason}` : '当前由 AI 正常托管';
+        const s = msgData.session;
+        const label = s.remark ? `${s.remark} (${selectedStaffBuyer.slice(0, 10)}…)` : selectedStaffBuyer;
+        document.getElementById('staffHeader').textContent = `当前会话：${label} (${stateLabel(s.state)})`;
+        const reasonPart = s.handoff_reason ? `触发原因：${s.handoff_reason}` : '当前由 AI 正常托管';
+        const notePart = s.note ? ` ｜ 客户备忘：${s.note}` : '';
+        document.getElementById('staffReason').textContent = reasonPart + notePart;
         renderMessages(document.getElementById('staffChat'), msgData.messages);
       }
     }
@@ -426,6 +452,34 @@
           notify_buyer: notifyBuyer
         })
       });
+      await refreshAll();
+    }
+
+    async function editSessionRemark() {
+      if (!selectedStaffBuyer) return;
+      const cur = sessionsById[selectedStaffBuyer] || {};
+      const remark = prompt(`给客户「${selectedStaffBuyer}」设置备注名（留空可清除）：`, cur.remark || '');
+      if (remark === null) return;
+      const note = prompt(`可选：填写客户备忘信息（如需求/地址/好友身份）：`, cur.note || '');
+      if (note === null) return;
+      await fetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/remark', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({remark, note})
+      });
+      await refreshAll();
+    }
+
+    async function resetSession(buyerId) {
+      if (!buyerId) return;
+      if (!confirm(`确定归档并清空「${buyerId}」的当前对话吗？\n\n原始记录会自动备份到本机 data/archives/ 目录供后续分析，随后该账号将重置为全新客户。`)) return;
+      const res = await fetch('/api/staff/sessions/' + encodeURIComponent(buyerId) + '/reset', {
+        method: 'POST'
+      });
+      const data = await res.json();
+      if (data.archive_file) {
+        alert(`已归档 ${data.deleted_messages} 条消息至本机：\n${data.archive_file}\n\n当前会话已重置为全新客户！`);
+      }
       await refreshAll();
     }
 

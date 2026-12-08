@@ -42,6 +42,8 @@ class Storage:
                     state TEXT NOT NULL DEFAULT 'AI_ACTIVE',
                     handoff_reason TEXT DEFAULT '',
                     unread_count INTEGER NOT NULL DEFAULT 0,
+                    remark TEXT DEFAULT '',
+                    note TEXT DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -80,6 +82,12 @@ class Storage:
                 );
                 """
             )
+            # 兼容已有老库：无损补充 remark / note 字段
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "remark" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN remark TEXT DEFAULT ''")
+            if "note" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN note TEXT DEFAULT ''")
 
     def ensure_session(self, buyer_id: str, channel: str = "web_sim") -> dict[str, Any]:
         ts = now_iso()
@@ -139,6 +147,85 @@ class Storage:
     def clear_unread(self, buyer_id: str) -> None:
         with self._conn() as conn:
             conn.execute("UPDATE sessions SET unread_count = 0 WHERE buyer_id = ?", (buyer_id,))
+
+    def update_session_remark(self, buyer_id: str, remark: str, note: str = "") -> dict[str, Any]:
+        """更新客户备注名与备忘信息（重置聊天记录时会保留备注）"""
+        self.ensure_session(buyer_id)
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE sessions SET remark = ?, note = ? WHERE buyer_id = ?",
+                (remark.strip(), note.strip(), buyer_id),
+            )
+            row = conn.execute("SELECT * FROM sessions WHERE buyer_id = ?", (buyer_id,)).fetchone()
+        return dict(row)
+
+    def reset_session(self, buyer_id: str) -> dict[str, Any]:
+        """
+        归档式清空：先把该买家的完整历史消息与审批单原样保存至 data/archives/*.json（供后续 Badcase 分析/Eval 使用），
+        再清空当前活跃上下文并将状态重置为 AI_ACTIVE，模拟全新客户对话。
+        """
+        session = self.ensure_session(buyer_id)
+        ts = now_iso()
+        archive_path_str = ""
+
+        with self._conn() as conn:
+            msg_rows = conn.execute(
+                "SELECT * FROM messages WHERE buyer_id = ? ORDER BY id ASC", (buyer_id,)
+            ).fetchall()
+            app_rows = conn.execute(
+                "SELECT * FROM approvals WHERE buyer_id = ? ORDER BY id ASC", (buyer_id,)
+            ).fetchall()
+
+            if msg_rows or app_rows:
+                archive_dir = self.db_path.parent / "archives"
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                safe_bid = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in buyer_id)
+                archive_file = archive_dir / f"{stamp}_{safe_bid}.json"
+
+                messages_dump = []
+                for r in msg_rows:
+                    item = dict(r)
+                    item["tool_calls"] = json.loads(item.pop("tool_calls_json") or "[]")
+                    messages_dump.append(item)
+
+                approvals_dump = []
+                for r in app_rows:
+                    item = dict(r)
+                    item["payload"] = json.loads(item.pop("payload_json") or "{}")
+                    approvals_dump.append(item)
+
+                archive_payload = {
+                    "archived_at": ts,
+                    "buyer_id": buyer_id,
+                    "session_before_reset": session,
+                    "message_count": len(messages_dump),
+                    "messages": messages_dump,
+                    "approvals": approvals_dump,
+                }
+                archive_file.write_text(
+                    json.dumps(archive_payload, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                archive_path_str = str(archive_file.relative_to(self.db_path.parent.parent))
+
+            deleted_msgs = conn.execute("DELETE FROM messages WHERE buyer_id = ?", (buyer_id,)).rowcount
+            deleted_apps = conn.execute("DELETE FROM approvals WHERE buyer_id = ?", (buyer_id,)).rowcount
+            conn.execute(
+                """
+                UPDATE sessions
+                SET state = ?, handoff_reason = '', unread_count = 0, updated_at = ?
+                WHERE buyer_id = ?
+                """,
+                (STATE_AI_ACTIVE, ts, buyer_id),
+            )
+            row = conn.execute("SELECT * FROM sessions WHERE buyer_id = ?", (buyer_id,)).fetchone()
+        return {
+            "session": dict(row) if row else session,
+            "deleted_messages": deleted_msgs,
+            "deleted_approvals": deleted_apps,
+            "archive_file": archive_path_str,
+        }
 
     def add_message(
         self,

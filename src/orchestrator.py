@@ -315,6 +315,21 @@ class SessionOrchestrator:
             )
         return updated
 
+    def reset_session(self, buyer_id: str) -> dict[str, Any]:
+        """归档保存后清空指定买家对话上下文与待审批单，重置为全新客户状态"""
+        self._cancel_pending_debounce(buyer_id)
+        res = self.storage.reset_session(buyer_id)
+        self.storage.add_event(
+            "session_reset",
+            buyer_id,
+            {
+                "deleted_messages": res["deleted_messages"],
+                "deleted_approvals": res["deleted_approvals"],
+                "archive_file": res.get("archive_file", ""),
+            },
+        )
+        return res
+
     async def staff_decide_approval(self, approval_id: int, decision: str, note: str = "") -> dict[str, Any]:
         """人工审批高危操作（同意 -> 调用业务写 API -> 通知买家 -> 恢复 AI 托管）"""
         approval = self.storage.get_approval(approval_id)

@@ -178,6 +178,11 @@ class ApprovalDecisionRequest(BaseModel):
     note: str = ""
 
 
+class StaffRemarkRequest(BaseModel):
+    remark: str = ""
+    note: str = ""
+
+
 # ---------------- Public & Webhook Endpoints ----------------
 
 
@@ -347,6 +352,25 @@ async def staff_set_state(buyer_id: str, payload: StaffStateRequest) -> dict[str
         raise HTTPException(status_code=400, detail=f"非法会话状态: {payload.state}")
     session = await orchestrator.staff_set_state(
         buyer_id, payload.state, payload.reason, notify_buyer=payload.notify_buyer
+    )
+    return {"status": "ok", "session": session}
+
+
+@app.post("/api/staff/sessions/{buyer_id}/reset")
+async def staff_reset_session(buyer_id: str) -> dict[str, Any]:
+    """一键清空指定买家的历史对话和审批单，模拟全新客户重新对话"""
+    res = orchestrator.reset_session(buyer_id)
+    return {"status": "ok", **res}
+
+
+@app.post("/api/staff/sessions/{buyer_id}/remark")
+async def staff_update_remark(buyer_id: str, payload: StaffRemarkRequest) -> dict[str, Any]:
+    """设置/修改客户备注名与备注信息"""
+    session = storage.update_session_remark(buyer_id, payload.remark, payload.note)
+    storage.add_event(
+        "session_remark_updated",
+        buyer_id,
+        {"remark": session.get("remark", ""), "note": session.get("note", "")},
     )
     return {"status": "ok", "session": session}
 
