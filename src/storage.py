@@ -325,6 +325,46 @@ class Storage:
             result.append(item)
         return result
 
+    def get_message(self, msg_id: int) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["tool_calls"] = json.loads(item.pop("tool_calls_json") or "[]")
+        item["graph_trace"] = json.loads(item.pop("graph_trace_json", "[]") or "[]")
+        return item
+
+    def list_messages_around(
+        self,
+        buyer_id: str,
+        msg_id: int,
+        *,
+        before: int = 4,
+        after: int = 2,
+    ) -> list[dict[str, Any]]:
+        """获取指定消息前后若干条上下文消息（用于一键排错快照定位）"""
+        with self._conn() as conn:
+            prev_rows = conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT * FROM messages WHERE buyer_id = ? AND id <= ? ORDER BY id DESC LIMIT ?
+                ) sub ORDER BY id ASC
+                """,
+                (buyer_id, msg_id, before + 1),
+            ).fetchall()
+            next_rows = conn.execute(
+                "SELECT * FROM messages WHERE buyer_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                (buyer_id, msg_id, after),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in [*prev_rows, *next_rows]:
+            item = dict(r)
+            item["tool_calls"] = json.loads(item.pop("tool_calls_json") or "[]")
+            item["graph_trace"] = json.loads(item.pop("graph_trace_json", "[]") or "[]")
+            out.append(item)
+        return out
+
     def create_approval(
         self,
         buyer_id: str,

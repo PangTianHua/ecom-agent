@@ -11,6 +11,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from src.agent import ALLOWED_MEMORY_SLOTS, CardPayload, LangGraphEcomAgent
+from src.agent.sandbox import redact_pii_text
 from src.channels.base import ChannelAdapter
 from src.channels.mock_shop import MockShopAdapter
 from src.channels.wechat_crypto import WeChatCrypto, WeChatCryptoError
@@ -587,3 +588,96 @@ async def staff_decide_approval(approval_id: int, payload: ApprovalDecisionReque
 @app.get("/api/events")
 async def api_events() -> dict[str, Any]:
     return {"events": storage.list_events(limit=40)}
+
+
+def _mask_buyer_id(buyer_id: str) -> str:
+    if len(buyer_id) <= 10:
+        return buyer_id
+    return f"{buyer_id[:6]}…{buyer_id[-4:]}"
+
+
+def _format_debug_snapshot(
+    *,
+    session: dict[str, Any],
+    context_messages: list[dict[str, Any]],
+    memories: list[dict[str, Any]],
+    focus_msg_id: int | None = None,
+) -> str:
+    remark = str(session.get("remark") or "无备注")
+    masked_id = _mask_buyer_id(str(session.get("buyer_id") or ""))
+    lines = [
+        f"【排错定位快照】消息 #{focus_msg_id}" if focus_msg_id else "【会话排错快照】",
+        f"- 客户：{remark} ({masked_id}) ｜ 渠道：{session.get('channel')} ｜ 线程：e{session.get('thread_epoch', 1)}",
+        f"- 当前状态：{session.get('state')} ｜ 转人工/状态原因：{session.get('handoff_reason') or '无'}",
+    ]
+    if memories:
+        mem_desc = "；".join(f"{m.get('slot_label')}={m.get('value')}" for m in memories[:6])
+        lines.append(f"- 长期客观记忆：{mem_desc}")
+    lines.append("- 上下文与执行轨迹：")
+    for m in context_messages:
+        marker = "👉 " if focus_msg_id and m.get("id") == focus_msg_id else "   "
+        safe_content, _ = redact_pii_text(str(m.get("content") or ""))
+        lat = f" ({m['latency_ms']}ms)" if m.get("latency_ms") else ""
+        lines.append(f"{marker}#{m['id']} [{str(m.get('created_at', ''))[11:]}] {m['role']}{lat}: {safe_content}")
+        if m.get("graph_trace"):
+            lines.append(f"      Trace: {' -> '.join(m['graph_trace'])}")
+        for tc in m.get("tool_calls") or []:
+            t_name = tc.get("tool", "")
+            t_perm = tc.get("permission", "")
+            t_status = tc.get("status", "")
+            t_ms = tc.get("duration_ms", 0)
+            t_args, _ = redact_pii_text(json.dumps(tc.get("args", {}), ensure_ascii=False))
+            t_prev, _ = redact_pii_text(str(tc.get("result_preview", ""))[:220])
+            lines.append(f"      Tool: {t_name} [{t_perm}|{t_status}|{t_ms}ms] args={t_args} => {t_prev}")
+    return "\n".join(lines)
+
+
+@app.get("/api/debug/message/{msg_id}")
+async def debug_message_snapshot(msg_id: int) -> dict[str, Any]:
+    """按单条消息 ID 导出脱敏排错快照（含前后上下文、LangGraph 节点轨迹、工具入参/出参、长期记忆）"""
+    msg = storage.get_message(msg_id)
+    if not msg:
+        raise HTTPException(status_code=404, detail=f"消息 #{msg_id} 不存在")
+    buyer_id = str(msg["buyer_id"])
+    session = storage.ensure_session(buyer_id)
+    ctx_msgs = storage.list_messages_around(buyer_id, msg_id, before=4, after=2)
+    memories = agent.memory_store.list_buyer_memories(buyer_id, include_expired=False)
+    copy_text = _format_debug_snapshot(
+        session=session,
+        context_messages=ctx_msgs,
+        memories=memories,
+        focus_msg_id=msg_id,
+    )
+    return {
+        "msg_id": msg_id,
+        "buyer_id_masked": _mask_buyer_id(buyer_id),
+        "remark": session.get("remark", ""),
+        "state": session.get("state", ""),
+        "handoff_reason": session.get("handoff_reason", ""),
+        "message": msg,
+        "context_messages": ctx_msgs,
+        "memories": memories,
+        "copy_text": copy_text,
+    }
+
+
+@app.get("/api/debug/session/{buyer_id}/snapshot")
+async def debug_session_snapshot(buyer_id: str, limit: int = Query(default=12, ge=1, le=30)) -> dict[str, Any]:
+    """导出指定会话最近 N 条消息的完整脱敏排错快照"""
+    session = storage.ensure_session(buyer_id)
+    msgs = storage.list_messages(buyer_id, limit=limit)
+    memories = agent.memory_store.list_buyer_memories(buyer_id, include_expired=False)
+    copy_text = _format_debug_snapshot(
+        session=session,
+        context_messages=msgs,
+        memories=memories,
+        focus_msg_id=None,
+    )
+    return {
+        "buyer_id_masked": _mask_buyer_id(buyer_id),
+        "remark": session.get("remark", ""),
+        "state": session.get("state", ""),
+        "handoff_reason": session.get("handoff_reason", ""),
+        "message_count": len(msgs),
+        "copy_text": copy_text,
+    }
