@@ -165,10 +165,22 @@ class TestPermissionsAndSandbox(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(policy.classify_intent("[Doge]"), "chitchat")
             self.assertEqual(policy.select_allowed_tools("chitchat", "buyer", agent.registry), [])
 
-            # 4. 输出合规校验拦截未付款状态幻觉
+            # 4. 输出合规校验拦截未付款状态幻觉与「空口谎称已转人工」幻觉
             audit = [{"tool": "list_orders", "result_preview": '[{"status_code": 10, "is_paid": false}]'}]
-            fixed = policy.validate_output_compliance("您已经付款成功，马上为您办理退款", audit)
+            fixed, _ = policy.validate_output_compliance("您已经付款成功，马上为您办理退款", audit)
             self.assertIn("待付款", fixed)
+
+            fake_reply = "我们是按次收费 199 元/次。\n\n您的情况我这边已经转人工客服了，人工同事稍后跟您确认。"
+            fixed2, rewrote = policy.validate_output_compliance(fake_reply, [], handoff_reason="")
+            self.assertTrue(rewrote)
+            self.assertIn("199 元/次", fixed2)
+            self.assertNotIn("已经转人工客服了", fixed2)
+            self.assertIn("回复「转人工」", fixed2)
+
+            # 若确实触发了真实 handoff_reason，则不误改写
+            real_fixed, real_rewrote = policy.validate_output_compliance(fake_reply, [], handoff_reason="买家要求转人工")
+            self.assertFalse(real_rewrote)
+            self.assertEqual(real_fixed, fake_reply)
 
 
 class TestMemoryAndCardExtraction(unittest.TestCase):
