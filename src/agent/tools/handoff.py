@@ -21,7 +21,13 @@ def register_handoff_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="escalate_to_human",
-            description="当买家情绪激动、明确要求找人工、涉及投诉纠纷、定制报价或当前工具无法处理时，将当前会话转接给人工客服。",
+            description=(
+                "仅在以下严格情况调用将当前会话转接人工客服："
+                "1) 买家明确提出要找人工/客服/店长；"
+                "2) 买家情绪明显激动、产生投诉或售后纠纷；"
+                "3) 系统接口报错导致完全无法推进。"
+                "注意：遇到大面积定制询价、加急预约、多项目咨询等正常售前需求时，禁止擅自调用本工具转人工，应先收集需求并告知买家可回复「转人工」对接。"
+            ),
             domain=ToolDomain.HANDOFF,
             permission=PermissionLevel.L4_CONTROL,
             args_schema=EscalateToHumanArgs,

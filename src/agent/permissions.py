@@ -217,7 +217,8 @@ class PermissionPolicyEngine:
             ),
             "presales": (
                 "【当前场景：售前导购】价格、规格、库存必须以实时工具查询为准；"
-                "涉及多件总价、面积加价、优惠减免或补差价计算时，务必调用 `calculate_order_amount` 精确计算，严禁心算。"
+                "涉及多件总价、面积加价、优惠减免或补差价计算时，务必调用 `calculate_order_amount` 精确计算，严禁心算；"
+                "遇到大面积定制或加急预约等特殊需求时，请继续以 AI 专业承接并收集需求、说明标准政策，提示买家可回复「转人工」对接人工，严禁擅自调用 escalate_to_human。"
             ),
             "order": (
                 "【当前场景：售中查单】严格按工具返回的 `status_text` 和 `is_paid` 答复；"

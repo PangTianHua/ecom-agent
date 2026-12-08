@@ -70,6 +70,12 @@
     .chk-row { display: flex; align-items: center; gap: 14px; font-size: 12px; color: #94a3b8; margin-top: 8px; flex-wrap: wrap; }
     .chk-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
     .right-stack { display: flex; flex-direction: column; gap: 14px; }
+    .debug-btn { background: transparent; color: #94a3b8; border: 1px solid #334155; padding: 1px 6px; border-radius: 5px; font-size: 10.5px; cursor: pointer; margin-left: 4px; }
+    .debug-btn:hover { background: #334155; color: #fff; }
+    .modal-mask { display: none; position: fixed; inset: 0; background: rgba(2,6,23,0.72); align-items: center; justify-content: center; z-index: 999; padding: 16px; }
+    .modal-mask.show { display: flex; }
+    .modal-box { background: #111827; border: 1px solid #334155; border-radius: 12px; padding: 16px; width: min(760px, 100%); display: flex; flex-direction: column; gap: 10px; }
+    .modal-box textarea { width: 100%; height: 320px; background: #0b1120; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 10px; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }
   </style>
 </head>
 <body>
@@ -152,6 +158,7 @@
         <h2>
           <span id="staffHeader">请选择左侧会话</span>
           <span class="row">
+            <button class="btn" onclick="copySessionDebug(this)">📋 复制会话排错快照</button>
             <button class="btn" onclick="editSessionRemark()">备注客户</button>
             <button class="btn danger" onclick="changeSessionState('HUMAN_HANDOFF')">手动接管(暂停AI)</button>
             <button class="btn ok" onclick="changeSessionState('AI_ACTIVE')">恢复AI托管</button>
@@ -186,6 +193,19 @@
           <div id="memoryList"><div class="hint">请选择左侧会话查看</div></div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <div id="debugModal" class="modal-mask" onclick="if(event.target===this) closeDebugModal()">
+    <div class="modal-box">
+      <div class="row" style="justify-content:space-between;">
+        <strong id="debugModalTitle">排错定位快照（已自动脱敏，可直接复制发给开发者/AI 定位问题）</strong>
+        <span class="row">
+          <button class="btn primary" onclick="copyDebugModalText()">一键复制</button>
+          <button class="btn" onclick="closeDebugModal()">关闭</button>
+        </span>
+      </div>
+      <textarea id="debugModalText" readonly></textarea>
     </div>
   </div>
 
@@ -340,7 +360,7 @@
       }
       container.innerHTML = messages.map(m => {
         const roleName = m.role === 'buyer' ? '买家' : (m.role === 'human_staff' ? '人工客服' : 'AI 客服');
-        let meta = `<span>${roleName} · ${m.created_at.slice(11)}</span>`;
+        let meta = `<span>#${m.id} · ${roleName} · ${m.created_at.slice(11)}</span>`;
         if (m.tool_calls && m.tool_calls.length) {
           meta += m.tool_calls.map(t => {
             const perm = t.permission ? ` [${t.permission.split('_')[0]}]` : '';
@@ -350,6 +370,7 @@
         if (m.latency_ms) {
           meta += `<span>${m.latency_ms}ms</span>`;
         }
+        meta += `<button class="debug-btn" title="复制该条消息的上下文、图轨迹和工具详情，方便快速排错定位" onclick="copyMsgDebug(${m.id}, this)">🐛 排错快照</button>`;
         let traceHtml = '';
         if (m.graph_trace && m.graph_trace.length) {
           traceHtml = `<div class="trace-line">Graph: ${escapeHtml(m.graph_trace.join(' → '))}</div>`;
@@ -702,6 +723,52 @@
       const note = prompt('请输入拒绝原因（留空则使用默认礼貌模板）：', '商品已发出，建议签收拒收或联系人工进一步核实');
       if (note === null) return;
       await decideApproval(id, decision, note);
+    }
+
+    async function copyTextOrOpenModal(text, title, btn) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          if (btn) {
+            const old = btn.textContent;
+            btn.textContent = '✅ 已复制';
+            setTimeout(() => { btn.textContent = old; }, 1800);
+          }
+          return;
+        }
+      } catch {}
+      document.getElementById('debugModalTitle').textContent = title;
+      const ta = document.getElementById('debugModalText');
+      ta.value = text;
+      document.getElementById('debugModal').classList.add('show');
+      ta.focus();
+      ta.select();
+    }
+
+    function closeDebugModal() {
+      document.getElementById('debugModal').classList.remove('show');
+    }
+
+    async function copyDebugModalText() {
+      const ta = document.getElementById('debugModalText');
+      ta.select();
+      try { await navigator.clipboard.writeText(ta.value); } catch { document.execCommand('copy'); }
+      closeDebugModal();
+    }
+
+    async function copyMsgDebug(msgId, btn) {
+      const res = await fetch('/api/debug/message/' + msgId);
+      if (!res.ok) return;
+      const data = await res.json();
+      await copyTextOrOpenModal(data.copy_text, `消息 #${msgId} 排错定位快照`, btn);
+    }
+
+    async function copySessionDebug(btn) {
+      if (!selectedStaffBuyer) return;
+      const res = await fetch('/api/debug/session/' + encodeURIComponent(selectedStaffBuyer) + '/snapshot?limit=12');
+      if (!res.ok) return;
+      const data = await res.json();
+      await copyTextOrOpenModal(data.copy_text, `会话「${data.remark || data.buyer_id_masked}」排错定位快照`, btn);
     }
 
     async function loadEvents() {
