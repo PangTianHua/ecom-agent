@@ -28,6 +28,7 @@ class Settings:
     # 入口安全限流与管理台远程访问鉴权
     rate_limit_per_min: int
     admin_access_token: str
+    allow_lan_admin: bool
     llm_provider: str
     llm_base_url: str
     llm_api_key: str
@@ -51,7 +52,14 @@ class Settings:
     vision_base_url: str
     vision_api_key: str
     vision_model: str
-    # Google Gemini 在线嵌入模型配置（配置 GEMINI_API_KEY 后自动启用 Hybrid BM25+Vector RRF 检索）
+    # 嵌入模型配置（支持本地自托管 OpenAI 兼容 ONNX 嵌入服务 / Google Gemini 在线嵌入 / 纯 BM25）
+    embedding_provider: str
+    local_embedding_base_url: str
+    local_embedding_api_key: str
+    local_embedding_model: str
+    local_embedding_dims: int
+    local_embedding_timeout_seconds: float
+    # Google Gemini 在线嵌入模型配置（当 EMBEDDING_PROVIDER=gemini 或未配置本地嵌入时启用）
     gemini_api_key: str
     gemini_base_url: str
     gemini_embedding_model: str
@@ -104,6 +112,7 @@ def load_settings() -> Settings:
         debounce_seconds=float(os.getenv("DEBOUNCE_SECONDS", "2.0")),
         rate_limit_per_min=int(os.getenv("RATE_LIMIT_PER_MIN", "60")),
         admin_access_token=os.getenv("ADMIN_ACCESS_TOKEN", "").strip(),
+        allow_lan_admin=_env_bool("ALLOW_LAN_ADMIN", False),
         llm_provider=os.getenv("LLM_PROVIDER", "minimax").strip(),
         llm_base_url=os.getenv("LLM_BASE_URL", "https://api.minimax.cn/v1").strip(),
         llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
@@ -124,6 +133,12 @@ def load_settings() -> Settings:
         vision_base_url=os.getenv("VISION_BASE_URL", "").strip(),
         vision_api_key=os.getenv("VISION_API_KEY", "").strip(),
         vision_model=os.getenv("VISION_MODEL", "").strip(),
+        embedding_provider=os.getenv("EMBEDDING_PROVIDER", "auto").strip().lower(),
+        local_embedding_base_url=os.getenv("LOCAL_EMBEDDING_BASE_URL", "").strip(),
+        local_embedding_api_key=os.getenv("LOCAL_EMBEDDING_API_KEY", "").strip(),
+        local_embedding_model=os.getenv("LOCAL_EMBEDDING_MODEL", "Qwen3-Embedding-0.6B").strip(),
+        local_embedding_dims=int(os.getenv("LOCAL_EMBEDDING_DIMS", "512")),
+        local_embedding_timeout_seconds=float(os.getenv("LOCAL_EMBEDDING_TIMEOUT_SECONDS", "15.0")),
         gemini_api_key=(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip(),
         gemini_base_url=os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").strip(),
         gemini_embedding_model=os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-2").strip(),
