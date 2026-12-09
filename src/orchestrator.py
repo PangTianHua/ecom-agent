@@ -34,10 +34,13 @@ class SessionOrchestrator:
         "切回ai",
         "找ai",
         "唤醒ai",
-        "智能客服",
+        "转智能客服",
+        "切回智能客服",
+        "恢复智能客服",
         "退出人工",
         "结束人工",
     )
+    RESUME_AI_NEGATIONS = ("不", "别", "勿", "没用", "太笨", "傻", "垃圾", "讨厌", "烦", "闭嘴", "滚", "差")
 
     def _cancel_pending_debounce(self, buyer_id: str) -> None:
         self._pending_texts.pop(buyer_id, None)
@@ -50,6 +53,8 @@ class SessionOrchestrator:
     def _is_resume_ai_command(cls, text: str) -> bool:
         compact = "".join(text.lower().split())
         if not compact or len(compact) > 20:
+            return False
+        if any(neg in compact for neg in cls.RESUME_AI_NEGATIONS):
             return False
         return any(p in compact for p in cls.RESUME_AI_PATTERNS)
 
@@ -75,6 +80,10 @@ class SessionOrchestrator:
         self._buyer_locks: dict[str, asyncio.Lock] = {}
 
     def _get_lock(self, buyer_id: str) -> asyncio.Lock:
+        if len(self._buyer_locks) > 500:
+            stale = [k for k, lk in self._buyer_locks.items() if k != buyer_id and not lk.locked()]
+            for k in stale[:250]:
+                self._buyer_locks.pop(k, None)
         if buyer_id not in self._buyer_locks:
             self._buyer_locks[buyer_id] = asyncio.Lock()
         return self._buyer_locks[buyer_id]
@@ -198,11 +207,38 @@ class SessionOrchestrator:
                 buyer_id,
                 {"channel": channel, "text": text, "state": STATE_HUMAN_HANDOFF},
             )
+            # 人工接管期间收到买家图片时，尝试补充 AI 看图摘要一并推送飞书，避免手机端看不到图
+            forward_text = text
+            if card is not None and card.card_type == "image":
+                vision_summary = (card.vision_summary or "").strip()
+                if not vision_summary and self.agent.image_analyzer.enabled:
+                    try:
+                        img_bytes: bytes | None = None
+                        mime_type = "image/jpeg"
+                        if card.media_id and hasattr(self.adapter, "download_media"):
+                            dl = await self.adapter.download_media(card.media_id)
+                            if dl:
+                                img_bytes, mime_type = dl
+                        vr = await self.agent.image_analyzer.analyze(
+                            pic_url=card.pic_url,
+                            image_bytes=img_bytes,
+                            mime_type=mime_type,
+                            user_hint=text,
+                        )
+                        if vr.ok and vr.summary:
+                            vision_summary = vr.summary.strip()
+                    except Exception:
+                        vision_summary = ""
+                if vision_summary:
+                    forward_text = f"{text}\n【AI看图摘要】{vision_summary}"
+                elif card.pic_url:
+                    forward_text = f"{text}\n图片链接：{card.pic_url}"
+
             # 人工接管期间，实时将微信买家新消息转发至飞书，支持直接引用回复直达微信
             await self.notifier.notify_handoff_buyer_message(
                 buyer_id=buyer_id,
                 buyer_label=self._buyer_label(session),
-                text=text,
+                text=forward_text,
             )
             return {"status": "routed_to_human", "state": STATE_HUMAN_HANDOFF}
 

@@ -134,8 +134,11 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="微信小店智能客服 Agent (LangGraph v1.x)",
-    version="0.6.0",
+    version="0.6.1",
     lifespan=lifespan,
+    docs_url="/docs" if settings.enable_api_docs else None,
+    redoc_url="/redoc" if settings.enable_api_docs else None,
+    openapi_url="/openapi.json" if settings.enable_api_docs else None,
 )
 
 wechat_crypto = (
@@ -348,6 +351,20 @@ def _extract_wechat_kf_event(data: dict[str, Any]) -> tuple[str, str, str, str, 
             raw_preview=json.dumps(img_obj or {"media_id": media_id, "pic_url": pic_url}, ensure_ascii=False)[:300],
         )
         text = "🖼️ [买家发送了一张图片] 请根据图片情况或补充说明协助买家处理。"
+    elif msg_type in ("voice", "video", "shortvideo", "location", "file", "emotion", "sticker") or any(
+        isinstance(src.get(k), dict) or isinstance(data.get(k), dict)
+        for k in ("voice", "video", "location", "file", "emotion")
+    ):
+        type_cn = {
+            "voice": "语音",
+            "video": "视频",
+            "shortvideo": "短视频",
+            "location": "位置",
+            "file": "文件",
+            "emotion": "表情",
+            "sticker": "表情",
+        }.get(msg_type, "非文本")
+        text = f"[买家发送了一条{type_cn}消息，系统暂无法直接解析该格式] 请礼貌告知买家优先发送文字或图片，或回复「转人工」由人工同事协助。"
 
     event_label = event or msg_type or "unknown"
     return event_label, buyer_id, text.strip(), msg_id, card
@@ -452,7 +469,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "0.6.0",
+        "version": "0.6.1",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,

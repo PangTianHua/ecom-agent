@@ -264,13 +264,33 @@ def extract_objective_slots(user_text: str) -> list[dict[str, str]]:
 
 _BOOKING_SERVICE_KEYWORDS = ("开荒保洁", "开荒", "保洁", "擦玻璃", "地毯清洗", "二次精保", "上门服务", "上门", "上工", "深度除胶")
 _BOOKING_HOUSE_TYPES = ("独栋别墅", "联排别墅", "别墅", "复式", "大平层", "毛坯房", "精装房", "写字楼", "办公室", "商铺", "公寓", "普通住宅")
-_BOOKING_SPECIAL_ITEMS = ("擦玻璃", "地毯清洗", "二次精保", "深度除胶", "除胶", "加急", "明天上工", "油烟机", "全屋消杀", "家电清洗")
+_BOOKING_SPECIAL_ITEMS = (
+    "擦玻璃",
+    "地毯清洗",
+    "二次精保",
+    "深度除胶",
+    "除胶",
+    "宠物除毛",
+    "猫毛",
+    "狗毛",
+    "除毛",
+    "除异味",
+    "宠物",
+    "加急",
+    "明天上工",
+    "油烟机",
+    "全屋消杀",
+    "家电清洗",
+)
 _BOOKING_DISTRICT_IGNORE = frozenset({"小区", "社区", "地区", "盲区", "景区", "园区", "城区", "郊区", "山区", "专区", "市区", "全区"})
 _BOOKING_DISTRICT_RE = re.compile(
     r"((?:北京|上海|广州|深圳|杭州|成都|重庆|南京|武汉|苏州|天津|西安|长沙|郑州|青岛|厦门|宁波)?[\u4e00-\u9fff]{2,5}(?:新区|区|县))"
 )
 _BOOKING_TIME_RE = re.compile(
-    r"(明天上午|明天下午|明天晚上|明天|后天上午|后天下午|后天|大后天|本周末|下周末|周末上午|周末下午|周末晚上|工作日上午|工作日下午|工作日晚上|周末|工作日|\d{1,2}月\d{1,2}[日号]|下周[一二三四五六日天]|周[一二三四五六日天](?:上午|下午|晚上)?)"
+    r"((?:大后天|后天|明天|今天|本周末|下周末|周末|工作日|\d{1,2}月\d{1,2}[日号]|下?周[一二三四五六日天])(?:早上|上午|中午|下午|晚上)?(?:\d{1,2}[点时](?:半|\d{1,2}分?)?)?)"
+)
+_BOOKING_RESCHEDULE_RE = re.compile(
+    r"(?:改到|改为|改至|改成|换成|调整到|挪到|改约到?)\s*((?:大后天|后天|明天|今天|本周末|下周末|周末|工作日|\d{1,2}月\d{1,2}[日号]|下?周[一二三四五六日天])(?:早上|上午|中午|下午|晚上)?(?:\d{1,2}[点时](?:半|\d{1,2}分?)?)?)"
 )
 
 
@@ -319,10 +339,14 @@ def extract_booking_fields(user_text: str, *, has_existing_draft: bool = False) 
             fields["district"] = cand[:16]
             break
 
-    # 5. 期望上门时间
-    m_time = _BOOKING_TIME_RE.search(text)
-    if m_time:
-        fields["preferred_time"] = m_time.group(1)
+    # 5. 期望上门时间（改期场景优先取「改到/换成」后的新时间；若一句含多个时间表达，取最后一个）
+    m_resched = _BOOKING_RESCHEDULE_RE.search(text)
+    if m_resched:
+        fields["preferred_time"] = m_resched.group(1)
+    else:
+        time_matches = [m.group(1) for m in _BOOKING_TIME_RE.finditer(text)]
+        if time_matches:
+            fields["preferred_time"] = time_matches[-1]
 
     # 6. 附加/加急需求（避免“深度除胶”和子串“除胶”重复记录）
     notes: list[str] = []

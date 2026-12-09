@@ -121,15 +121,17 @@ class OnnxEmbeddingEngine:
         onnx_file = cfg["onnx_file"]
 
         print(f"[embed-server] Loading preset={cfg['preset']} repo={repo} file={onnx_file} ...", flush=True)
-        tok_path = hf_hub_download(repo_id=repo, filename="tokenizer.json", cache_dir=cache_dir)
-        onnx_path = hf_hub_download(repo_id=repo, filename=onnx_file, cache_dir=cache_dir)
+        # 优先使用本地已缓存文件，断网或镜像限流时依然可秒级重启，绝不重复消耗流量
+        tok_path, _ = self._resolve_hf_file(repo, "tokenizer.json", cache_dir)
+        onnx_path, freshly_downloaded = self._resolve_hf_file(repo, onnx_file, cache_dir)
 
-        # 可选下载外部权重文件（例如 model_fp16.onnx_data）与 config.json
-        for extra in (f"{onnx_file}_data", "config.json"):
-            try:
-                hf_hub_download(repo_id=repo, filename=extra, cache_dir=cache_dir)
-            except Exception:
-                pass
+        # 仅在首次联网拉取模型时尝试可选外部权重文件（例如 model_fp16.onnx_data）与 config.json
+        if freshly_downloaded:
+            for extra in (f"{onnx_file}_data", "config.json"):
+                try:
+                    hf_hub_download(repo_id=repo, filename=extra, cache_dir=cache_dir)
+                except Exception:
+                    pass
 
         self.tokenizer = Tokenizer.from_file(tok_path)
         self.tokenizer.no_padding()
@@ -166,6 +168,20 @@ class OnnxEmbeddingEngine:
             f"primary_out={self.primary_output} | eos={self.eos_id} pad={self.pad_id} | PeakRSS={_rss_mb()}MB",
             flush=True,
         )
+
+    @staticmethod
+    def _resolve_hf_file(repo: str, filename: str, cache_dir: str) -> tuple[str, bool]:
+        try:
+            local_path = hf_hub_download(
+                repo_id=repo,
+                filename=filename,
+                cache_dir=cache_dir,
+                local_files_only=True,
+            )
+            return local_path, False
+        except Exception:
+            downloaded = hf_hub_download(repo_id=repo, filename=filename, cache_dir=cache_dir)
+            return downloaded, True
 
     def _detect_special_id(self, candidates: tuple[str, ...]) -> int | None:
         for tok in candidates:
