@@ -91,8 +91,10 @@ orchestrator = SessionOrchestrator(
     notifier=notifier,
     debounce_seconds=settings.debounce_seconds,
 )
-# 绑定飞书机器人远程审批执行器（允许管理员在飞书私聊直接发「同意 #1 / 拒绝 #1」）
+# 绑定飞书机器人远程审批、直接回复微信买家与恢复 AI 执行器
 feishu_bot._approval_executor = orchestrator.staff_decide_approval
+feishu_bot._reply_executor = orchestrator.staff_reply
+feishu_bot._state_executor = orchestrator.staff_set_state
 
 
 @asynccontextmanager
