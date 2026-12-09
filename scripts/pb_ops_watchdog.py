@@ -13,9 +13,12 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
+import tarfile
 import time
 from datetime import datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -96,7 +99,90 @@ def check_cpolar_url_drift(
     return {"status": "unchanged", "current": current, "previous": previous, "changed": False}
 
 
-def backup_sqlite_daily(data_dir: Path, backups_root: Path, *, keep_days: int = BACKUP_KEEP_DAYS) -> dict[str, Any]:
+def _detect_docker_env() -> tuple[str, dict[str, str]]:
+    """探测宿主机 docker CLI 与 Lima Docker socket（兼容 launchd 精简 PATH 环境）"""
+    env = os.environ.copy()
+    home = Path.home()
+    extra_paths = [
+        str(home / ".local/bin"),
+        str(home / ".local/docker-stack/lima/bin"),
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+    ]
+    env["PATH"] = ":".join(extra_paths + [env.get("PATH", "")])
+    if not env.get("DOCKER_HOST"):
+        lima_sock = home / ".lima/docker/sock/docker.sock"
+        if lima_sock.exists():
+            env["DOCKER_HOST"] = f"unix://{lima_sock}"
+    docker_bin = shutil.which("docker", path=env["PATH"]) or ""
+    return docker_bin, env
+
+
+def _is_docker_container_running(container: str) -> tuple[bool, str, dict[str, str]]:
+    docker_bin, env = _detect_docker_env()
+    if not docker_bin or not container:
+        return False, "", env
+    try:
+        r = subprocess.run(
+            [docker_bin, "inspect", "-f", "{{.State.Running}}", container],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=env,
+        )
+        return r.returncode == 0 and r.stdout.strip() == "true", docker_bin, env
+    except Exception:
+        return False, docker_bin, env
+
+
+def _snapshot_from_docker_container(container: str, docker_bin: str, env: dict[str, str], dst_dir: Path) -> int:
+    """在运行中的容器内对 /app/data 做 SQLite 在线一致性快照并流式解包到宿主机目录"""
+    inner_script = (
+        "import io, pathlib, shutil, sqlite3, sys, tarfile, tempfile\n"
+        "src = pathlib.Path('/app/data')\n"
+        "with tempfile.TemporaryDirectory() as td:\n"
+        "    tdir = pathlib.Path(td)\n"
+        "    for db in sorted(src.glob('*.db')):\n"
+        "        sc = sqlite3.connect(str(db), timeout=10)\n"
+        "        dc = sqlite3.connect(str(tdir / db.name))\n"
+        "        try:\n"
+        "            with dc: sc.backup(dc)\n"
+        "        finally:\n"
+        "            dc.close(); sc.close()\n"
+        "    for jf in sorted(src.glob('*.json')):\n"
+        "        shutil.copy2(jf, tdir / jf.name)\n"
+        "    buf = io.BytesIO()\n"
+        "    with tarfile.open(fileobj=buf, mode='w') as tf:\n"
+        "        for f in sorted(tdir.iterdir()):\n"
+        "            tf.add(f, arcname=f.name)\n"
+        "    sys.stdout.buffer.write(buf.getvalue())\n"
+    )
+    proc = subprocess.run(
+        [docker_bin, "exec", container, "python3", "-c", inner_script],
+        capture_output=True,
+        timeout=30,
+        env=env,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"docker backup failed: {proc.stderr.decode('utf-8', errors='ignore')[:300]}")
+    backed = 0
+    with tarfile.open(fileobj=BytesIO(proc.stdout), mode="r:") as tf:
+        for member in tf.getmembers():
+            if member.isfile() and "/" not in member.name and not member.name.startswith("."):
+                src_f = tf.extractfile(member)
+                if src_f is not None:
+                    (dst_dir / member.name).write_bytes(src_f.read())
+                    backed += 1
+    return backed
+
+
+def backup_sqlite_daily(
+    data_dir: Path,
+    backups_root: Path,
+    *,
+    keep_days: int = BACKUP_KEEP_DAYS,
+    docker_container: str = "",
+) -> dict[str, Any]:
     today = datetime.now().strftime("%Y-%m-%d")
     day_dir = backups_root / today
     if day_dir.exists() and any(day_dir.glob("*.db")):
@@ -105,22 +191,28 @@ def backup_sqlite_daily(data_dir: Path, backups_root: Path, *, keep_days: int = 
     tmp_dir = backups_root / f".tmp_{today}_{int(time.time())}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     backed = 0
+    source = "host"
     try:
-        for db_file in sorted(data_dir.glob("*.db")):
-            dst = tmp_dir / db_file.name
-            src_conn = sqlite3.connect(str(db_file), timeout=10)
-            dst_conn = sqlite3.connect(str(dst))
-            try:
-                with dst_conn:
-                    src_conn.backup(dst_conn)
-            finally:
-                dst_conn.close()
-                src_conn.close()
-            backed += 1
+        in_docker, docker_bin, docker_env = _is_docker_container_running(docker_container)
+        if in_docker:
+            backed = _snapshot_from_docker_container(docker_container, docker_bin, docker_env, tmp_dir)
+            source = f"docker:{docker_container}"
+        else:
+            for db_file in sorted(data_dir.glob("*.db")):
+                dst = tmp_dir / db_file.name
+                src_conn = sqlite3.connect(str(db_file), timeout=10)
+                dst_conn = sqlite3.connect(str(dst))
+                try:
+                    with dst_conn:
+                        src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+                    src_conn.close()
+                backed += 1
 
-        for json_file in sorted(data_dir.glob("*.json")):
-            shutil.copy2(json_file, tmp_dir / json_file.name)
-            backed += 1
+            for json_file in sorted(data_dir.glob("*.json")):
+                shutil.copy2(json_file, tmp_dir / json_file.name)
+                backed += 1
 
         if day_dir.exists():
             shutil.rmtree(day_dir)
@@ -137,7 +229,7 @@ def backup_sqlite_daily(data_dir: Path, backups_root: Path, *, keep_days: int = 
             shutil.rmtree(item, ignore_errors=True)
             pruned += 1
 
-    return {"status": "backed_up", "dir": str(day_dir), "files": backed, "pruned": pruned}
+    return {"status": "backed_up", "source": source, "dir": str(day_dir), "files": backed, "pruned": pruned}
 
 
 def rotate_logs_copytruncate(logs_dir: Path, *, max_bytes: int = LOG_ROTATE_BYTES) -> list[str]:
@@ -239,13 +331,13 @@ def main() -> None:
         cooldown_file=settings.data_dir / ".last_down_alert_ts",
         notify_fn=_send_feishu_alert,
     )
-    backup = backup_sqlite_daily(settings.data_dir, backups_dir)
+    backup = backup_sqlite_daily(settings.data_dir, backups_dir, docker_container="ecom-agent")
     rotated = rotate_logs_copytruncate(logs_dir)
 
     print(
         f"[watchdog {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] "
         f"cpolar={drift['status']}({drift['current'] or 'none'}) "
-        f"health={health} backup={backup['status']}({backup.get('files', 0)}) "
+        f"health={health} backup={backup['status']}[{backup.get('source', 'host')}]({backup.get('files', 0)}) "
         f"rotated={rotated}",
         flush=True,
     )

@@ -1,0 +1,37 @@
+services:
+  ecom-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
+    image: ecom-agent-demo:0.6.2
+    container_name: ecom-agent
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+      DATA_DIR: /app/data
+      ENABLE_LOCAL_OS_NOTIFY: "false"
+      # 容器内直连宿主机原生运行的 Qwen3 ONNX 嵌入服务（默认指向 Lima 宿主机网关）
+      LOCAL_EMBEDDING_BASE_URL: ${DOCKER_LOCAL_EMBEDDING_BASE_URL:-http://host.lima.internal:18766/v1}
+    extra_hosts:
+      - "host.lima.internal:192.168.5.2"
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "0.0.0.0:${PORT:-18765}:18765"
+    volumes:
+      # 使用 Docker 原生 Linux ext4 命名卷存放 SQLite WAL，避免跨 macOS 宿主机 SSHFS/9p 挂载产生锁库风险
+      # 若部署在原生 Linux 服务器上，可按需替换为 ./data:/app/data
+      - ecom_agent_data:/app/data
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  ecom_agent_data:
+    name: ecom_agent_data
