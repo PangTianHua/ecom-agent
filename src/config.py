@@ -39,9 +39,13 @@ class Settings:
     max_tool_rounds: int
     max_tool_calls_per_turn: int
     memory_ttl_days: int
-    # 人工审批与转人工通知配置
+    # 人工审批与转人工通知配置（macOS 本地 + Webhook + 飞书自研应用机器人）
     enable_local_os_notify: bool
     alert_webhook_url: str
+    alert_webhook_secret: str
+    feishu_app_id: str
+    feishu_app_secret: str
+    feishu_receive_id: str
     # 多模态图片视觉识别（默认启用并复用 MiniMax-M3 主模型，也可独立指定其他 Vision 模型）
     enable_vision: bool
     vision_base_url: str
@@ -112,6 +116,10 @@ def load_settings() -> Settings:
         memory_ttl_days=int(os.getenv("MEMORY_TTL_DAYS", "30")),
         enable_local_os_notify=_env_bool("ENABLE_LOCAL_OS_NOTIFY", True),
         alert_webhook_url=os.getenv("ALERT_WEBHOOK_URL", "").strip(),
+        alert_webhook_secret=os.getenv("ALERT_WEBHOOK_SECRET", "").strip(),
+        feishu_app_id=os.getenv("FEISHU_APP_ID", "").strip(),
+        feishu_app_secret=os.getenv("FEISHU_APP_SECRET", "").strip(),
+        feishu_receive_id=os.getenv("FEISHU_RECEIVE_ID", "").strip(),
         enable_vision=_env_bool("ENABLE_VISION", True),
         vision_base_url=os.getenv("VISION_BASE_URL", "").strip(),
         vision_api_key=os.getenv("VISION_API_KEY", "").strip(),

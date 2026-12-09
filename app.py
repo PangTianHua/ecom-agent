@@ -18,6 +18,7 @@ from src.channels.mock_shop import MockShopAdapter
 from src.channels.wechat_crypto import WeChatCrypto, WeChatCryptoError
 from src.channels.wechat_shop import WeChatShopAdapter
 from src.config import BASE_DIR, settings
+from src.feishu_bot import FeishuAppBot
 from src.notifier import StaffNotifier
 from src.orchestrator import SessionOrchestrator
 from src.rag import GeminiEmbeddingProvider, LocalKnowledgeRAG
@@ -65,9 +66,17 @@ def _is_daily_budget_exceeded() -> bool:
 
 
 adapter = _build_adapter()
+feishu_bot = FeishuAppBot(
+    app_id=settings.feishu_app_id,
+    app_secret=settings.feishu_app_secret,
+    storage=storage,
+    default_receive_id=settings.feishu_receive_id,
+)
 notifier = StaffNotifier(
     enable_local_os_notify=settings.enable_local_os_notify,
     alert_webhook_url=settings.alert_webhook_url,
+    alert_webhook_secret=settings.alert_webhook_secret,
+    feishu_bot=feishu_bot,
 )
 agent = LangGraphEcomAgent(
     adapter,
@@ -82,14 +91,18 @@ orchestrator = SessionOrchestrator(
     notifier=notifier,
     debounce_seconds=settings.debounce_seconds,
 )
+# 绑定飞书机器人远程审批执行器（允许管理员在飞书私聊直接发「同意 #1 / 拒绝 #1」）
+feishu_bot._approval_executor = orchestrator.staff_decide_approval
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await agent.startup()
+    await feishu_bot.startup()
     try:
         yield
     finally:
+        await feishu_bot.shutdown()
         await agent.shutdown()
 
 
@@ -378,6 +391,11 @@ class PromoteEvalRequest(BaseModel):
     expected_must_not_contain: list[str] = Field(default_factory=list)
     expect_handoff: bool = False
     note: str = Field(default="", max_length=200)
+
+
+class BindFeishuRequest(BaseModel):
+    receive_id: str = Field(..., max_length=128)
+    receive_id_type: str = Field(default="", max_length=32)
 
 
 # ---------------- Public & Webhook Endpoints ----------------
@@ -957,6 +975,15 @@ async def staff_notify_test() -> dict[str, Any]:
     res = await notifier.send_test_notification()
     storage.add_event("notifier_test_triggered", "staff", res)
     return {"status": "ok", **res}
+
+
+@app.post("/api/staff/notify/bind-feishu", dependencies=[Depends(require_admin_access)])
+async def staff_bind_feishu(payload: BindFeishuRequest) -> dict[str, Any]:
+    rid = payload.receive_id.strip()
+    if not rid:
+        raise HTTPException(status_code=400, detail="receive_id 不能为空")
+    bound_id, bound_type = feishu_bot.bind_target(rid, payload.receive_id_type)
+    return {"status": "ok", "receive_id": bound_id, "receive_id_type": bound_type, "feishu_app": feishu_bot.get_status()}
 
 
 @app.get("/api/staff/analytics", dependencies=[Depends(require_admin_access)])
