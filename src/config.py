@@ -29,6 +29,7 @@ class Settings:
     rate_limit_per_min: int
     admin_access_token: str
     allow_lan_admin: bool
+    enable_api_docs: bool
     llm_provider: str
     llm_base_url: str
     llm_api_key: str
@@ -113,6 +114,7 @@ def load_settings() -> Settings:
         rate_limit_per_min=int(os.getenv("RATE_LIMIT_PER_MIN", "60")),
         admin_access_token=os.getenv("ADMIN_ACCESS_TOKEN", "").strip(),
         allow_lan_admin=_env_bool("ALLOW_LAN_ADMIN", False),
+        enable_api_docs=_env_bool("ENABLE_API_DOCS", False),
         llm_provider=os.getenv("LLM_PROVIDER", "minimax").strip(),
         llm_base_url=os.getenv("LLM_BASE_URL", "https://api.minimax.cn/v1").strip(),
         llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
@@ -138,7 +140,7 @@ def load_settings() -> Settings:
         local_embedding_api_key=os.getenv("LOCAL_EMBEDDING_API_KEY", "").strip(),
         local_embedding_model=os.getenv("LOCAL_EMBEDDING_MODEL", "Qwen3-Embedding-0.6B").strip(),
         local_embedding_dims=int(os.getenv("LOCAL_EMBEDDING_DIMS", "512")),
-        local_embedding_timeout_seconds=float(os.getenv("LOCAL_EMBEDDING_TIMEOUT_SECONDS", "15.0")),
+        local_embedding_timeout_seconds=float(os.getenv("LOCAL_EMBEDDING_TIMEOUT_SECONDS", "3.0")),
         gemini_api_key=(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip(),
         gemini_base_url=os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").strip(),
         gemini_embedding_model=os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-2").strip(),

@@ -176,7 +176,7 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
         model: str = "Qwen3-Embedding-0.6B",
         output_dimensionality: int = 512,
         api_key: str = "",
-        timeout_s: float = 15.0,
+        timeout_s: float = 3.0,
         batch_size: int = 8,
     ) -> None:
         raw_base = base_url.strip().rstrip("/")
@@ -186,7 +186,7 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
         self.model = model.strip() or "Qwen3-Embedding-0.6B"
         self.output_dimensionality = max(0, int(output_dimensionality or 0))
         self.api_key = api_key.strip()
-        self.timeout_s = max(2.0, float(timeout_s))
+        self.timeout_s = max(1.0, float(timeout_s))
         self.batch_size = max(1, int(batch_size))
 
     @property
@@ -217,7 +217,9 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
         }
         if self.output_dimensionality > 0:
             payload["dimensions"] = self.output_dimensionality
-        with httpx.Client(timeout=timeout_s) as client:
+        expected_count = 1 if isinstance(inputs, str) else len(inputs)
+        # trust_env=False 防止本地/局域网回环请求被系统代理（如 Clash/Surge）误拦截
+        with httpx.Client(timeout=timeout_s, trust_env=False) as client:
             resp = client.post(
                 self._embeddings_url,
                 headers=self._headers(input_type=input_type),
@@ -234,16 +236,23 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
             if self.output_dimensionality > 0 and len(vec) > self.output_dimensionality:
                 vec = vec[: self.output_dimensionality]
             vectors.append(_l2_normalize(vec))
+        if len(vectors) != expected_count:
+            raise RuntimeError(f"Embedding count mismatch: expected {expected_count}, got {len(vectors)}")
         return vectors
 
     def embed_query(self, text: str) -> list[float]:
         vecs = self._post_embeddings(text, input_type="query", timeout_s=self.timeout_s)
         return vecs[0] if vecs else []
 
-    def embed_documents(self, docs: list[dict[str, str]]) -> list[list[float]]:
+    def embed_documents(
+        self,
+        docs: list[dict[str, str]],
+        *,
+        timeout_override: float | None = None,
+    ) -> list[list[float]]:
         if not docs:
             return []
-        doc_timeout = max(self.timeout_s * 3.0, 45.0)
+        doc_timeout = float(timeout_override) if timeout_override is not None else max(self.timeout_s * 6.0, 25.0)
         all_vectors: list[list[float]] = []
         for start in range(0, len(docs), self.batch_size):
             chunk = docs[start : start + self.batch_size]
@@ -478,9 +487,12 @@ class LocalKnowledgeRAG:
       配合 SQLite 本地文档/Query 向量缓存；跨境网络异常时自动无感降级纯 BM25，永不中断客服。
     """
 
-    RRF_K = 60.0
-    W_BM25 = 0.45
-    W_DENSE = 0.55
+    W_BM25 = 0.25
+    W_DENSE = 0.75
+    BM25_NORM_K = 6.0
+    CIRCUIT_FAILURE_THRESHOLD = 2
+    CIRCUIT_COOLDOWN_SECONDS = 60.0
+    LOW_CONFIDENCE_COSINE = 0.40
 
     def __init__(
         self,
@@ -499,6 +511,9 @@ class LocalKnowledgeRAG:
         self.daily_char_limit = max(1000, int(daily_char_limit))
         self._recent_call_ts: deque[float] = deque()
         self._quota_lock = threading.Lock()
+        self._sync_lock = threading.Lock()
+        self._embed_fail_count = 0
+        self._embed_circuit_open_until = 0.0
         self._docs_cache: list[dict[str, Any]] | None = None
         self._docs_mtime: float = 0.0
         self._vector_cache = (
@@ -507,6 +522,18 @@ class LocalKnowledgeRAG:
             else None
         )
         self._ensure_kb_file()
+
+    def _is_circuit_open(self) -> bool:
+        return time.time() < self._embed_circuit_open_until
+
+    def _record_embed_success(self) -> None:
+        self._embed_fail_count = 0
+        self._embed_circuit_open_until = 0.0
+
+    def _record_embed_failure(self) -> None:
+        self._embed_fail_count += 1
+        if self._embed_fail_count >= self.CIRCUIT_FAILURE_THRESHOLD:
+            self._embed_circuit_open_until = time.time() + self.CIRCUIT_COOLDOWN_SECONDS
 
     def get_embed_quota_status(self) -> dict[str, Any]:
         if self._vector_cache is None or self.embedding_provider is None:
@@ -518,6 +545,7 @@ class LocalKnowledgeRAG:
                 "model": self.embedding_provider.model_name,
                 "quota_guarded": False,
                 "unlimited": True,
+                "circuit_open": self._is_circuit_open(),
                 "calls_used": 0,
                 "calls_limit": 0,
                 "chars_used": 0,
@@ -533,6 +561,7 @@ class LocalKnowledgeRAG:
             "model": self.embedding_provider.model_name,
             "quota_guarded": True,
             "unlimited": False,
+            "circuit_open": self._is_circuit_open(),
             "day": usage.get("day", ""),
             "calls_used": calls_used,
             "calls_limit": self.daily_call_limit,
@@ -654,37 +683,40 @@ class LocalKnowledgeRAG:
         return True
 
     def sync_doc_vectors(self) -> dict[str, Any]:
-        """增量同步文档向量：仅对新增或正文发生变更的条目调用 Gemini Embedding，零浪费额度"""
+        """增量同步文档向量（单飞行互斥锁防并发惊群）：仅对新增或正文发生变更的条目调用 Embedding"""
         if self.embedding_provider is None or self._vector_cache is None:
             return {"enabled": False, "synced": 0, "mode": self.mode_name, "quota_exceeded": False, "error": ""}
-        docs = self.load_docs()
-        ns = self.embedding_provider.model_name
-        cached = self._vector_cache.get_doc_vectors(ns)
-        missing_docs: list[tuple[str, str, dict[str, str]]] = []
-        for doc in docs:
-            did = str(doc.get("id", ""))
-            title = str(doc.get("title", ""))
-            body = f"{' '.join(doc.get('tags', []))} {doc.get('content', '')}".strip()
-            h = _sha256(f"{title}\n{body}")
-            if did not in cached or cached[did][0] != h:
-                missing_docs.append((did, h, {"title": title, "text": body}))
-        if not missing_docs:
-            return {"enabled": True, "synced": 0, "mode": self.mode_name, "quota_exceeded": False, "error": ""}
-        try:
-            total_chars = sum(len(x[2].get("title", "")) + len(x[2].get("text", "")) for x in missing_docs)
-            batch_calls = max(1, (len(missing_docs) + 99) // 100)
-            self._consume_embed_quota_or_raise(calls=batch_calls, chars=total_chars)
-            vectors = self.embedding_provider.embed_documents([x[2] for x in missing_docs])
-            synced = 0
-            for (did, h, _), vec in zip(missing_docs, vectors):
-                if vec:
-                    self._vector_cache.put_doc_vector(did, ns, h, vec)
-                    synced += 1
-            return {"enabled": True, "synced": synced, "mode": self.mode_name, "quota_exceeded": False, "error": ""}
-        except EmbedQuotaExceededError as exc:
-            return {"enabled": True, "synced": 0, "mode": "bm25_quota_guard", "quota_exceeded": True, "error": str(exc)}
-        except Exception as exc:
-            return {"enabled": True, "synced": 0, "mode": "bm25", "quota_exceeded": False, "error": str(exc)[:180]}
+        with self._sync_lock:
+            docs = self.load_docs()
+            ns = self.embedding_provider.model_name
+            cached = self._vector_cache.get_doc_vectors(ns)
+            missing_docs: list[tuple[str, str, dict[str, str]]] = []
+            for doc in docs:
+                did = str(doc.get("id", ""))
+                title = str(doc.get("title", ""))
+                body = f"{' '.join(doc.get('tags', []))} {doc.get('content', '')}".strip()
+                h = _sha256(f"{title}\n{body}")
+                if did not in cached or cached[did][0] != h:
+                    missing_docs.append((did, h, {"title": title, "text": body}))
+            if not missing_docs:
+                return {"enabled": True, "synced": 0, "mode": self.mode_name, "quota_exceeded": False, "error": ""}
+            try:
+                total_chars = sum(len(x[2].get("title", "")) + len(x[2].get("text", "")) for x in missing_docs)
+                batch_calls = max(1, (len(missing_docs) + 99) // 100)
+                self._consume_embed_quota_or_raise(calls=batch_calls, chars=total_chars)
+                vectors = self.embedding_provider.embed_documents([x[2] for x in missing_docs])
+                self._record_embed_success()
+                synced = 0
+                for (did, h, _), vec in zip(missing_docs, vectors):
+                    if vec:
+                        self._vector_cache.put_doc_vector(did, ns, h, vec)
+                        synced += 1
+                return {"enabled": True, "synced": synced, "mode": self.mode_name, "quota_exceeded": False, "error": ""}
+            except EmbedQuotaExceededError as exc:
+                return {"enabled": True, "synced": 0, "mode": "bm25_quota_guard", "quota_exceeded": True, "error": str(exc)}
+            except Exception as exc:
+                self._record_embed_failure()
+                return {"enabled": True, "synced": 0, "mode": "bm25", "quota_exceeded": False, "error": str(exc)[:180]}
 
     async def aupsert_and_sync(
         self,
@@ -716,7 +748,7 @@ class LocalKnowledgeRAG:
     def _bm25_rank(self, query: str, docs: list[dict[str, Any]]) -> list[tuple[float, dict[str, Any]]]:
         q_tokens = _tokenize_zh(query)
         if not q_tokens:
-            return [(1.0, d) for d in docs]
+            return []
 
         q_set = set(q_tokens)
         n_docs = max(len(docs), 1)
@@ -746,7 +778,8 @@ class LocalKnowledgeRAG:
                     continue
                 idf = math.log(1.0 + (n_docs - df.get(qt, 0) + 0.5) / (df.get(qt, 0) + 0.5))
                 freq = tf[qt]
-                weight = 1.8 if len(qt) >= 2 else 0.7
+                # 降低中文单字偶发碰撞权重（0.25），强化 2-gram 词组（2.0），防止词面噪声反超语义向量
+                weight = 2.0 if len(qt) >= 2 else 0.25
                 score += weight * idf * (freq * (k1 + 1)) / (freq + k1 * (1 - b + b * dl / avg_len))
 
             for tag in doc.get("tags", []):
@@ -761,10 +794,15 @@ class LocalKnowledgeRAG:
 
     def _dense_rank(self, query: str, docs: list[dict[str, Any]]) -> list[tuple[float, dict[str, Any]]]:
         assert self.embedding_provider is not None and self._vector_cache is not None
+        if self._is_circuit_open():
+            return []
+        if not _tokenize_zh(query):
+            return []
+
         ns = self.embedding_provider.model_name
         cached = self._vector_cache.get_doc_vectors(ns)
 
-        # 1. 增量检查文档向量，仅变更或新增文档才调在线 Embedding API
+        # 1. 增量检查文档向量：小批缺失在短超时内单飞行同步；大批缺失后台异步补齐，绝不阻塞实时对话
         missing_docs: list[tuple[str, str, dict[str, str]]] = []
         doc_vec_map: dict[str, list[float]] = {}
         for doc in docs:
@@ -778,16 +816,39 @@ class LocalKnowledgeRAG:
                 missing_docs.append((doc_id, h, {"title": title, "text": body}))
 
         if missing_docs:
-            total_chars = sum(len(item[2].get("title", "")) + len(item[2].get("text", "")) for item in missing_docs)
-            batch_calls = max(1, (len(missing_docs) + 99) // 100)
-            self._consume_embed_quota_or_raise(calls=batch_calls, chars=total_chars)
-            vectors = self.embedding_provider.embed_documents([item[2] for item in missing_docs])
-            for (doc_id, h, _), vec in zip(missing_docs, vectors):
-                if vec:
-                    self._vector_cache.put_doc_vector(doc_id, ns, h, vec)
-                    doc_vec_map[doc_id] = vec
+            if len(missing_docs) > 10:
+                threading.Thread(target=self.sync_doc_vectors, daemon=True).start()
+                if not doc_vec_map:
+                    return []
+            else:
+                with self._sync_lock:
+                    cached_again = self._vector_cache.get_doc_vectors(ns)
+                    still_missing = []
+                    for doc_id, h, payload in missing_docs:
+                        if doc_id in cached_again and cached_again[doc_id][0] == h:
+                            doc_vec_map[doc_id] = cached_again[doc_id][1]
+                        else:
+                            still_missing.append((doc_id, h, payload))
+                    if still_missing:
+                        total_chars = sum(
+                            len(item[2].get("title", "")) + len(item[2].get("text", "")) for item in still_missing
+                        )
+                        batch_calls = max(1, (len(still_missing) + 99) // 100)
+                        self._consume_embed_quota_or_raise(calls=batch_calls, chars=total_chars)
+                        if isinstance(self.embedding_provider, OpenAICompatibleEmbeddingProvider):
+                            live_doc_timeout = min(max(self.embedding_provider.timeout_s * 1.5, 4.0), 5.5)
+                            vectors = self.embedding_provider.embed_documents(
+                                [item[2] for item in still_missing],
+                                timeout_override=live_doc_timeout,
+                            )
+                        else:
+                            vectors = self.embedding_provider.embed_documents([item[2] for item in still_missing])
+                        for (doc_id, h, _), vec in zip(still_missing, vectors):
+                            if vec:
+                                self._vector_cache.put_doc_vector(doc_id, ns, h, vec)
+                                doc_vec_map[doc_id] = vec
 
-        # 2. 归一化 Query 并命中本地缓存（高频问题 0ms 网络延迟，0 额度消耗）
+        # 2. 归一化 Query 并命中本地缓存（高频问题 ~10ms，0 穿透）
         norm_q = re.sub(r"[\s，。！？!?,~～]+", "", query.strip().lower())
         q_hash = _sha256(norm_q or query.strip())
         q_vec = self._vector_cache.get_query_vector(q_hash, ns)
@@ -797,6 +858,7 @@ class LocalKnowledgeRAG:
             if q_vec:
                 self._vector_cache.put_query_vector(q_hash, ns, q_vec)
 
+        self._record_embed_success()
         if not q_vec:
             return []
 
@@ -814,22 +876,25 @@ class LocalKnowledgeRAG:
         docs = self.load_docs()
         bm25_ranked = self._bm25_rank(query, docs)
 
-        if self.embedding_provider is not None and query.strip():
+        if self.embedding_provider is not None and query.strip() and _tokenize_zh(query):
             try:
                 dense_ranked = self._dense_rank(query, docs)
                 if dense_ranked:
-                    rrf_scores: dict[str, float] = {}
+                    bm25_score_map = {str(d.get("id", "")): float(s) for s, d in bm25_ranked}
+                    dense_sim_map = {str(d.get("id", "")): float(sim) for sim, d in dense_ranked}
                     doc_by_id = {str(d.get("id", "")): d for d in docs}
 
-                    for rank, (_, d) in enumerate(bm25_ranked, start=1):
-                        did = str(d.get("id", ""))
-                        rrf_scores[did] = rrf_scores.get(did, 0.0) + self.W_BM25 / (self.RRF_K + rank)
+                    # 平滑分数融合：消除传统 RRF 在「零词面重叠」时的排名断层，兼顾强语义理解与关键词/标签精确加权
+                    hybrid_scores: dict[str, float] = {}
+                    for did in doc_by_id:
+                        d_sim = max(0.0, dense_sim_map.get(did, 0.0))
+                        b_raw = max(0.0, bm25_score_map.get(did, 0.0))
+                        b_norm = b_raw / (b_raw + self.BM25_NORM_K) if b_raw > 0 else 0.0
+                        hybrid_scores[did] = self.W_DENSE * d_sim + self.W_BM25 * b_norm
 
-                    for rank, (_, d) in enumerate(dense_ranked, start=1):
-                        did = str(d.get("id", ""))
-                        rrf_scores[did] = rrf_scores.get(did, 0.0) + self.W_DENSE / (self.RRF_K + rank)
-
-                    fused = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)
+                    max_cos = dense_ranked[0][0] if dense_ranked else 0.0
+                    low_conf = max_cos < self.LOW_CONFIDENCE_COSINE
+                    fused = sorted(hybrid_scores.items(), key=lambda x: x[1], reverse=True)
                     return [
                         {
                             "id": did,
@@ -837,6 +902,8 @@ class LocalKnowledgeRAG:
                             "category": doc_by_id[did].get("category", ""),
                             "content": doc_by_id[did].get("content", ""),
                             "score": round(score, 5),
+                            "dense_sim": dense_sim_map.get(did, 0.0),
+                            "low_confidence": low_conf,
                             "retrieval": "hybrid_rrf",
                         }
                         for did, score in fused[:top_k]
@@ -855,8 +922,8 @@ class LocalKnowledgeRAG:
                     for s, d in bm25_ranked[:top_k]
                 ]
             except Exception:
-                # 跨境网络波动或限流时自动无感降级纯 BM25，保障客服永不中断
-                pass
+                # 嵌入服务异常或超时时立即计入熔断并无感降级纯 BM25，保障客服永不中断
+                self._record_embed_failure()
 
         return [
             {

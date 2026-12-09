@@ -73,6 +73,8 @@ class FeishuAppBot:
         self._bot_name: str = ""
         self._ws_connected: bool = False
         self._ws_error: str = ""
+        self._ws_reconnects: int = 0
+        self._stop_event = threading.Event()
         self._ws_thread: threading.Thread | None = None
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._seen_msg_ids: deque[str] = deque(maxlen=200)
@@ -120,6 +122,7 @@ class FeishuAppBot:
             "receive_id_type": rtype,
             "ws_connected": self._ws_connected,
             "ws_error": self._ws_error,
+            "ws_reconnects": self._ws_reconnects,
         }
 
     def _get_token_sync(self) -> str:
@@ -328,6 +331,17 @@ class FeishuAppBot:
         if s and s.get("remark"):
             return f"{s['remark']} ({mask_feishu_id(buyer_id)})"
         return mask_feishu_id(buyer_id) or buyer_id
+
+    def _active_handoff_sessions(self) -> list[dict[str, Any]]:
+        return [s for s in self.storage.list_sessions() if s.get("state") == STATE_HUMAN_HANDOFF]
+
+    def _format_ambiguous_handoff_body(self, handoffs: list[dict[str, Any]], action_hint: str) -> str:
+        lines = [f"⚠️ 当前同时有 **{len(handoffs)} 位** 客户处于人工接管状态，为防串人误发，请明确指定对象：\n"]
+        for s in handoffs[:6]:
+            label = s.get("remark") or mask_feishu_id(s["buyer_id"])
+            lines.append(f"• **{label}**（`{mask_feishu_id(s['buyer_id'])}`）")
+        lines.append(f"\n💡 {action_hint}")
+        return "\n".join(lines)
 
     def _resolve_active_handoff_buyer(self) -> str:
         """定位当前默认人工接管买家：优先最近活跃人工买家，其次唯一处于人工态的买家"""
@@ -547,6 +561,19 @@ class FeishuAppBot:
                     matched = self.storage.find_buyer_by_query(arg)
                     target_buyer = str(matched["buyer_id"]) if matched else ""
                 if not target_buyer:
+                    handoffs = self._active_handoff_sessions()
+                    if len(handoffs) >= 2:
+                        self._send_card_sync(
+                            receive_id=reply_target,
+                            receive_id_type=reply_type,
+                            kind="handoff",
+                            title="微信小店客服 · 请指定要恢复 AI 的客户",
+                            body=self._format_ambiguous_handoff_body(
+                                handoffs,
+                                "请长按引用对应买家卡片发 `恢复AI`，或发 `恢复AI 客户备注`。",
+                            ),
+                        )
+                        return
                     target_buyer = self._resolve_active_handoff_buyer()
                 if not target_buyer:
                     self._send_card_sync(
@@ -600,7 +627,17 @@ class FeishuAppBot:
                     self._state_executor(bid, STATE_HUMAN_HANDOFF, "飞书远程人工接管", notify_buyer=False),
                     self._main_loop,
                 )
-                fut.result(timeout=15)
+                try:
+                    fut.result(timeout=15)
+                except Exception as exc:
+                    self._send_card_sync(
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                        kind="handoff",
+                        title="微信小店客服 · 接管失败",
+                        body=f"原因：{exc}",
+                    )
+                    return
                 self.storage.set_setting("feishu_active_buyer_id", bid)
                 self._send_card_sync(
                     receive_id=reply_target,
@@ -636,6 +673,19 @@ class FeishuAppBot:
                         target_buyer = str(cand["buyer_id"])
                         reply_body = parts[1].strip()
                 if not target_buyer:
+                    handoffs = self._active_handoff_sessions()
+                    if len(handoffs) >= 2:
+                        self._send_card_sync(
+                            receive_id=reply_target,
+                            receive_id_type=reply_type,
+                            kind="handoff",
+                            title="微信小店客服 · 多客户接管中（防串人拦截）",
+                            body=self._format_ambiguous_handoff_body(
+                                handoffs,
+                                "请长按引用对应客户的卡片直接打字，或发 `回复 客户备注 内容`。",
+                            ),
+                        )
+                        return
                     target_buyer = self._resolve_active_handoff_buyer()
                 if not target_buyer:
                     self._send_card_sync(
@@ -668,41 +718,67 @@ class FeishuAppBot:
             logger.warning("Feishu incoming message error: %s", exc)
 
     def _run_ws_forever(self) -> None:
-        thread_loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(thread_loop)
-        try:
-            import lark_oapi as lark
-            from lark_oapi.ws import client as ws_mod
-
-            # 为飞书长连接线程绑定独立事件循环，避免与 Uvicorn 主循环冲突
-            ws_mod.loop = thread_loop
-            event_handler = (
-                lark.EventDispatcherHandler.builder("", "")
-                .register_p2_im_message_receive_v1(self._handle_incoming_message)
-                .build()
-            )
-            ws_client = lark.ws.Client(
-                self.app_id,
-                self.app_secret,
-                event_handler=event_handler,
-                log_level=lark.LogLevel.WARNING,
-            )
-            self._ws_connected = True
-            self._ws_error = ""
-            ws_client.start()
-        except Exception as exc:
-            self._ws_connected = False
-            self._ws_error = str(exc)[:180]
-            logger.warning("Feishu WS thread stopped: %s", exc)
-        finally:
+        backoff_seq = (2.0, 5.0, 15.0, 30.0)
+        attempt = 0
+        while not self._stop_event.is_set():
+            thread_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(thread_loop)
+            started_at = time.time()
             try:
-                thread_loop.close()
+                import lark_oapi as lark
+                from lark_oapi.ws import client as ws_mod
+
+                # 为飞书长连接线程绑定独立事件循环，避免与 Uvicorn 主循环冲突
+                ws_mod.loop = thread_loop
+                event_handler = (
+                    lark.EventDispatcherHandler.builder("", "")
+                    .register_p2_im_message_receive_v1(self._handle_incoming_message)
+                    .build()
+                )
+                ws_client = lark.ws.Client(
+                    self.app_id,
+                    self.app_secret,
+                    event_handler=event_handler,
+                    log_level=lark.LogLevel.WARNING,
+                )
+                self._ws_connected = True
+                self._ws_error = ""
+                ws_client.start()
+                if not self._stop_event.is_set():
+                    self._ws_connected = False
+                    self._ws_error = "ws_client exited unexpectedly, reconnecting"
+            except Exception as exc:
+                self._ws_connected = False
+                self._ws_error = str(exc)[:180]
+                logger.warning("Feishu WS disconnected: %s", exc)
+            finally:
+                try:
+                    thread_loop.close()
+                except Exception:
+                    pass
+
+            if self._stop_event.is_set():
+                break
+            # 若本次稳定运行超过 60 秒后才断线，重置退避步长
+            if time.time() - started_at > 60.0:
+                attempt = 0
+            delay = backoff_seq[min(attempt, len(backoff_seq) - 1)]
+            attempt += 1
+            self._ws_reconnects += 1
+            try:
+                self.storage.add_event(
+                    "feishu_ws_reconnecting",
+                    "feishu_bot",
+                    {"attempt": self._ws_reconnects, "delay_s": delay, "error": self._ws_error},
+                )
             except Exception:
                 pass
+            self._stop_event.wait(delay)
 
     async def startup(self) -> None:
         if not self.enabled:
             return
+        self._stop_event.clear()
         self._main_loop = asyncio.get_running_loop()
         await self.refresh_bot_info()
         if self._ws_thread is None or not self._ws_thread.is_alive():
@@ -714,6 +790,7 @@ class FeishuAppBot:
             self._ws_thread.start()
 
     async def shutdown(self) -> None:
+        self._stop_event.set()
         self._ws_connected = False
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()

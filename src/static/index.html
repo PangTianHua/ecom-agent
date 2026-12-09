@@ -252,11 +252,11 @@
         <h2>
           <span>商家知识库条目 <span id="kbModeTag" class="tag perm">加载中...</span></span>
           <span class="row">
-            <span id="kbQuotaTag" class="badge">Gemini 额度: -</span>
+            <span id="kbQuotaTag" class="badge">向量引擎: -</span>
             <button class="btn primary" onclick="resetKbForm()">+ 新增条目</button>
           </span>
         </h2>
-        <div class="hint">在线增删改 FAQ 政策，保存后自动原子写入 knowledge_base.json 并触发 Gemini 增量向量更新（零重复计费）。</div>
+        <div class="hint">在线增删改 FAQ 政策，保存后自动原子写入 knowledge_base.json 并触发增量向量同步（本地 Qwen3 零费用 / 云端零重复计费）。</div>
         <div id="kbList" style="max-height:560px;overflow-y:auto;">加载中...</div>
       </div>
 
@@ -1197,9 +1197,15 @@
         const data = await res.json();
         document.getElementById('kbModeTag').textContent = data.rag_mode || 'bm25';
         const q = data.embed_quota || {};
-        document.getElementById('kbQuotaTag').textContent = q.enabled
-          ? `Gemini 额度: ${q.calls_used}/${q.calls_limit} 次/日`
-          : '纯 BM25 本地模式';
+        if (!q.enabled) {
+          document.getElementById('kbQuotaTag').textContent = '纯 BM25 本地模式';
+        } else if (q.unlimited || q.quota_guarded === false) {
+          document.getElementById('kbQuotaTag').textContent = q.circuit_open
+            ? '本地向量 · 降级熔断中'
+            : '本地向量 · 无限额度';
+        } else {
+          document.getElementById('kbQuotaTag').textContent = `云端额度: ${q.calls_used}/${q.calls_limit} 次/日`;
+        }
 
         kbDocsById = {};
         (data.docs || []).forEach(d => { kbDocsById[d.id] = d; });
@@ -1284,10 +1290,17 @@
         document.getElementById('kbDocId').value = data.doc.id;
         document.getElementById('kbDocId').disabled = true;
         const sync = data.sync || {};
-        const syncMsg = sync.enabled
-          ? (sync.quota_exceeded ? '已保存（Gemini 配额已满，自动降级 BM25）' : `已保存，增量同步 ${sync.synced} 条向量`)
-          : '已保存（本地 BM25 实时生效）';
-        document.getElementById('kbSaveHint').textContent = '✅ ' + syncMsg;
+        let syncMsg = '✅ 已保存（本地 BM25 实时生效）';
+        if (sync.enabled) {
+          if (sync.quota_exceeded) {
+            syncMsg = '⚠️ 已保存（云端配额已满，自动降级 BM25）';
+          } else if (sync.error) {
+            syncMsg = `⚠️ 规则已保存，但向量同步失败（已降级 BM25）：${sync.error}`;
+          } else {
+            syncMsg = `✅ 已保存，增量同步 ${sync.synced} 条向量`;
+          }
+        }
+        document.getElementById('kbSaveHint').textContent = syncMsg;
         await loadKbDocs(true);
       } catch (err) {
         showError('保存知识库失败：' + err.message);
@@ -1393,9 +1406,21 @@
             <div class="kpi-sub">待确认 ${bks.DRAFT || 0} ｜ 已排期 ${bks.CONFIRMED || 0} ｜ 已完成 ${bks.COMPLETED || 0}</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-label">Gemini 嵌入免费额度</div>
-            <div class="kpi-value" style="font-size:20px;">${eq.enabled ? `${eq.calls_used}/${eq.calls_limit}` : 'BM25'}</div>
-            <div class="kpi-sub">${eq.enabled ? `今日字符 ${eq.chars_used}/${eq.chars_limit}` : '未配置 GEMINI_API_KEY'}</div>
+            <div class="kpi-label">${eq.enabled && (eq.unlimited || eq.quota_guarded === false) ? '本地向量嵌入引擎' : '云端嵌入免费额度'}</div>
+            <div class="kpi-value" style="font-size:20px;color:${eq.circuit_open ? '#fbbf24' : '#34d399'};">${
+              !eq.enabled
+                ? 'BM25'
+                : (eq.unlimited || eq.quota_guarded === false)
+                  ? (eq.circuit_open ? '降级 BM25' : '无限额度')
+                  : `${eq.calls_used}/${eq.calls_limit}`
+            }</div>
+            <div class="kpi-sub">${
+              !eq.enabled
+                ? '纯 BM25 本地词法模式'
+                : (eq.unlimited || eq.quota_guarded === false)
+                  ? `${escapeHtml(eq.model || 'Local ONNX')}（零云端费用）`
+                  : `今日字符 ${eq.chars_used}/${eq.chars_limit}`
+            }</div>
           </div>
         `;
 
