@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import ipaddress
 import json
 import time
 import xml.etree.ElementTree as ET
@@ -21,7 +22,12 @@ from src.config import BASE_DIR, settings
 from src.feishu_bot import FeishuAppBot
 from src.notifier import StaffNotifier
 from src.orchestrator import SessionOrchestrator
-from src.rag import GeminiEmbeddingProvider, LocalKnowledgeRAG
+from src.rag import (
+    EmbeddingProvider,
+    GeminiEmbeddingProvider,
+    LocalKnowledgeRAG,
+    OpenAICompatibleEmbeddingProvider,
+)
 from src.storage import (
     STATE_AI_ACTIVE,
     STATE_HUMAN_HANDOFF,
@@ -31,17 +37,35 @@ from src.storage import (
 )
 
 storage = Storage(settings.db_path)
-embedding_provider = (
-    GeminiEmbeddingProvider(
-        api_key=settings.gemini_api_key,
-        model=settings.gemini_embedding_model,
-        output_dimensionality=settings.gemini_embedding_dims,
-        base_url=settings.gemini_base_url,
-        proxy_url=settings.gemini_proxy_url,
-    )
-    if settings.gemini_api_key
-    else None
-)
+
+
+def _build_embedding_provider() -> EmbeddingProvider | None:
+    mode = settings.embedding_provider
+    if mode in ("bm25", "none", "off"):
+        return None
+    if mode in ("local", "local_openai", "openai_compatible") or (
+        mode == "auto" and bool(settings.local_embedding_base_url)
+    ):
+        if settings.local_embedding_base_url:
+            return OpenAICompatibleEmbeddingProvider(
+                base_url=settings.local_embedding_base_url,
+                model=settings.local_embedding_model,
+                output_dimensionality=settings.local_embedding_dims,
+                api_key=settings.local_embedding_api_key,
+                timeout_s=settings.local_embedding_timeout_seconds,
+            )
+    if mode in ("gemini", "auto") and settings.gemini_api_key:
+        return GeminiEmbeddingProvider(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_embedding_model,
+            output_dimensionality=settings.gemini_embedding_dims,
+            base_url=settings.gemini_base_url,
+            proxy_url=settings.gemini_proxy_url,
+        )
+    return None
+
+
+embedding_provider = _build_embedding_provider()
 rag = LocalKnowledgeRAG(
     settings.data_dir / "knowledge_base.json",
     embedding_provider=embedding_provider,
@@ -110,7 +134,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="微信小店智能客服 Agent (LangGraph v1.x)",
-    version="0.5.0",
+    version="0.6.0",
     lifespan=lifespan,
 )
 
@@ -140,11 +164,22 @@ def _extract_admin_token(request: Request) -> str:
     return (request.query_params.get("token") or "").strip()
 
 
+def _is_private_lan_host(host: str) -> bool:
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        return False
+
+
 def require_admin_access(request: Request) -> None:
     """
     保护管理台、买家模拟器、审批与排错接口：
     - 本机直连（127.0.0.1 / ::1 且无反向代理/隧道转发头）免鉴权，保持本地开发零摩擦；
-    - 经由公网隧道（如 cpolar/ngrok/nginx）或非本机来源访问时：
+    - 当显式开启 ALLOW_LAN_ADMIN=true 且无反向代理/隧道转发头时，允许同局域网私有 IP 直连访问管理台；
+    - 经由公网隧道（如 cpolar/ngrok/nginx）或非授权来源访问时：
       - 若未配置 ADMIN_ACCESS_TOKEN -> 一律 403 拒绝（仅保留 /webhook/wechat 对外开放）；
       - 若已配置 ADMIN_ACCESS_TOKEN -> 必须通过 Bearer / X-Admin-Token / ?token= 恒定时间验签。
     """
@@ -153,8 +188,11 @@ def require_admin_access(request: Request) -> None:
         bool(request.headers.get(h))
         for h in ("x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded")
     )
-    if client_host in _LOCAL_HOSTS and not has_proxy_headers:
-        return
+    if not has_proxy_headers:
+        if client_host in _LOCAL_HOSTS:
+            return
+        if settings.allow_lan_admin and _is_private_lan_host(client_host):
+            return
 
     configured_token = settings.admin_access_token
     if not configured_token:
@@ -414,7 +452,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "0.5.0",
+        "version": "0.6.0",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,

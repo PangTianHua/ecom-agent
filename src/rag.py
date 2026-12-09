@@ -20,9 +20,11 @@ import httpx
 
 class EmbeddingProvider(ABC):
     """
-    向量嵌入模型扩展接口（内置 Google Gemini 在线实现 GeminiEmbeddingProvider）。
+    向量嵌入模型扩展接口（内置本地 OpenAI 兼容服务 OpenAICompatibleEmbeddingProvider 与 Google Gemini 实现）。
     与现有 BM25 词法召回做 RRF 混合检索（Hybrid RAG），网络异常自动无感降级纯 BM25。
     """
+
+    requires_quota_guard: bool = True
 
     @property
     @abstractmethod
@@ -153,6 +155,105 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
                 for emb in embeddings:
                     vals = emb.get("values") or []
                     all_vectors.append(_l2_normalize([float(x) for x in vals]))
+        return all_vectors
+
+
+class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
+    """
+    本地/局域网自托管 OpenAI 兼容 `/v1/embeddings` 嵌入模型客户端（零额度费用）：
+    - 适配 `services/embed_server`（Qwen3-Embedding-0.6B / gte-multilingual-base / bge-base-zh-v1.5 ONNX），
+      亦兼容 llama-server / Ollama / vLLM 等标准 OpenAI `/v1/embeddings` 接口；
+    - 通过标准 HTTP 头 `X-Input-Type: query|document` 区分查询/入库模式，兼容所有严格校验 JSON 字段的 OpenAI 端点；
+    - `requires_quota_guard = False`：本地推理不受云端免费层日额度熔断限制。
+    """
+
+    requires_quota_guard: bool = False
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str = "Qwen3-Embedding-0.6B",
+        output_dimensionality: int = 512,
+        api_key: str = "",
+        timeout_s: float = 15.0,
+        batch_size: int = 8,
+    ) -> None:
+        raw_base = base_url.strip().rstrip("/")
+        if raw_base and not raw_base.endswith("/v1") and not raw_base.endswith("/embeddings"):
+            raw_base = f"{raw_base}/v1"
+        self.base_url = raw_base
+        self.model = model.strip() or "Qwen3-Embedding-0.6B"
+        self.output_dimensionality = max(0, int(output_dimensionality or 0))
+        self.api_key = api_key.strip()
+        self.timeout_s = max(2.0, float(timeout_s))
+        self.batch_size = max(1, int(batch_size))
+
+    @property
+    def model_name(self) -> str:
+        if self.output_dimensionality > 0:
+            return f"local:{self.model}:{self.output_dimensionality}"
+        return f"local:{self.model}"
+
+    @property
+    def _embeddings_url(self) -> str:
+        if self.base_url.endswith("/embeddings"):
+            return self.base_url
+        return f"{self.base_url}/embeddings"
+
+    def _headers(self, *, input_type: str) -> dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "X-Input-Type": input_type,
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def _post_embeddings(self, inputs: str | list[str], *, input_type: str, timeout_s: float) -> list[list[float]]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "input": inputs,
+        }
+        if self.output_dimensionality > 0:
+            payload["dimensions"] = self.output_dimensionality
+        with httpx.Client(timeout=timeout_s) as client:
+            resp = client.post(
+                self._embeddings_url,
+                headers=self._headers(input_type=input_type),
+                json=payload,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        items = data.get("data") or []
+        items_sorted = sorted(items, key=lambda x: int(x.get("index", 0)))
+        vectors: list[list[float]] = []
+        for item in items_sorted:
+            emb = item.get("embedding") or []
+            vec = [float(x) for x in emb]
+            if self.output_dimensionality > 0 and len(vec) > self.output_dimensionality:
+                vec = vec[: self.output_dimensionality]
+            vectors.append(_l2_normalize(vec))
+        return vectors
+
+    def embed_query(self, text: str) -> list[float]:
+        vecs = self._post_embeddings(text, input_type="query", timeout_s=self.timeout_s)
+        return vecs[0] if vecs else []
+
+    def embed_documents(self, docs: list[dict[str, str]]) -> list[list[float]]:
+        if not docs:
+            return []
+        doc_timeout = max(self.timeout_s * 3.0, 45.0)
+        all_vectors: list[list[float]] = []
+        for start in range(0, len(docs), self.batch_size):
+            chunk = docs[start : start + self.batch_size]
+            texts = [
+                f"{d.get('title', '').strip()}\n{d.get('text', '').strip()}".strip()
+                if d.get("title")
+                else str(d.get("text", "")).strip()
+                for d in chunk
+            ]
+            all_vectors.extend(self._post_embeddings(texts, input_type="document", timeout_s=doc_timeout))
         return all_vectors
 
 
@@ -410,12 +511,28 @@ class LocalKnowledgeRAG:
     def get_embed_quota_status(self) -> dict[str, Any]:
         if self._vector_cache is None or self.embedding_provider is None:
             return {"enabled": False}
+        guarded = bool(getattr(self.embedding_provider, "requires_quota_guard", True))
+        if not guarded:
+            return {
+                "enabled": True,
+                "model": self.embedding_provider.model_name,
+                "quota_guarded": False,
+                "unlimited": True,
+                "calls_used": 0,
+                "calls_limit": 0,
+                "chars_used": 0,
+                "chars_limit": 0,
+                "rpm_limit": 0,
+                "quota_exceeded": False,
+            }
         usage = self._vector_cache.get_daily_usage()
         calls_used = int(usage.get("calls", 0) or 0)
         chars_used = int(usage.get("chars", 0) or 0)
         return {
             "enabled": True,
             "model": self.embedding_provider.model_name,
+            "quota_guarded": True,
+            "unlimited": False,
             "day": usage.get("day", ""),
             "calls_used": calls_used,
             "calls_limit": self.daily_call_limit,
@@ -426,8 +543,10 @@ class LocalKnowledgeRAG:
         }
 
     def _consume_embed_quota_or_raise(self, calls: int, chars: int) -> None:
-        """在真正发送外部 HTTP 请求前执行硬额度校验（线程安全 + 重启持久 + 分钟级滑窗），超限直接阻断"""
+        """在真正发送外部 HTTP 请求前执行硬额度校验（本地自托管模型免熔断，云端 API 线程安全 + 重启持久）"""
         assert self._vector_cache is not None
+        if not getattr(self.embedding_provider, "requires_quota_guard", True):
+            return
         with self._quota_lock:
             now = time.time()
             while self._recent_call_ts and now - self._recent_call_ts[0] > 60.0:

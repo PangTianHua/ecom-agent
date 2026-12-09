@@ -1,0 +1,13 @@
+[project]
+name = "ecom-embed-server"
+version = "0.1.0"
+description = "轻量级跨平台本地 ONNX 嵌入模型推理服务（OpenAI /v1/embeddings 兼容，专为低功耗 CPU / macOS 12 x86_64 优化）"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "onnxruntime==1.19.2",
+    "tokenizers>=0.20.0",
+    "numpy>=1.26.0,<2.3",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "huggingface-hub>=0.25.0",
+]
