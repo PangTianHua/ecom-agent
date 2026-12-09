@@ -198,6 +198,12 @@ class SessionOrchestrator:
                 buyer_id,
                 {"channel": channel, "text": text, "state": STATE_HUMAN_HANDOFF},
             )
+            # 人工接管期间，实时将微信买家新消息转发至飞书，支持直接引用回复直达微信
+            await self.notifier.notify_handoff_buyer_message(
+                buyer_id=buyer_id,
+                buyer_label=self._buyer_label(session),
+                text=text,
+            )
             return {"status": "routed_to_human", "state": STATE_HUMAN_HANDOFF}
 
         # 2. WAITING_APPROVAL（LangGraph interrupt 挂起态）：
@@ -227,6 +233,8 @@ class SessionOrchestrator:
                 await self.notifier.notify_handoff_required(
                     buyer_label=self._buyer_label(session),
                     reason=reason,
+                    buyer_id=buyer_id,
+                    buyer_text=text,
                 )
                 notice = "非常理解您的心情，已优先为您转接人工客服介入处理，人工客服正在查看您的审批单和聊天记录，请稍候。"
                 await self._deliver_reply(buyer_id, "ai", notice, channel=channel, model="guardrail")
@@ -329,6 +337,8 @@ class SessionOrchestrator:
                 await self.notifier.notify_handoff_required(
                     buyer_label=self._buyer_label(session),
                     reason=result.handoff_reason,
+                    buyer_id=buyer_id,
+                    buyer_text=merged_text,
                 )
             elif result.approval_request:
                 req = result.approval_request
@@ -362,6 +372,7 @@ class SessionOrchestrator:
                     summary=approval["summary"],
                     approval_id=approval["id"],
                     amount=float(payload.get("amount", 0) or 0),
+                    buyer_id=buyer_id,
                 )
 
             await self._deliver_reply(

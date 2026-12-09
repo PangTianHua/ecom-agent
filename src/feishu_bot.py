@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 import httpx
 
-from src.storage import STATE_HUMAN_HANDOFF, STATE_WAITING_APPROVAL, Storage
+from src.storage import STATE_AI_ACTIVE, STATE_HUMAN_HANDOFF, STATE_WAITING_APPROVAL, Storage
 
 logger = logging.getLogger("feishu_bot")
 
@@ -56,12 +56,16 @@ class FeishuAppBot:
         storage: Storage,
         default_receive_id: str = "",
         approval_executor: Callable[[int, str, str], Any] | None = None,
+        reply_executor: Callable[..., Any] | None = None,
+        state_executor: Callable[..., Any] | None = None,
     ) -> None:
         self.app_id = app_id.strip()
         self.app_secret = app_secret.strip()
         self.storage = storage
         self.default_receive_id = default_receive_id.strip()
         self._approval_executor = approval_executor
+        self._reply_executor = reply_executor
+        self._state_executor = state_executor
 
         self._token: str = ""
         self._token_expire_at: float = 0.0
@@ -197,11 +201,23 @@ class FeishuAppBot:
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         extra = extra or {}
-        emoji = "💰" if kind == "approval" else ("🙋" if kind == "handoff" else ("✅" if kind == "bind" else "🔔"))
+        emoji = (
+            "💰"
+            if kind == "approval"
+            else (
+                "🙋"
+                if kind == "handoff"
+                else ("💬" if kind == "buyer_msg" else ("✅" if kind == "bind" else "🔔"))
+            )
+        )
         template = (
             "red"
             if kind == "approval"
-            else ("orange" if kind == "handoff" else ("green" if kind == "bind" else "blue"))
+            else (
+                "orange"
+                if kind == "handoff"
+                else ("turquoise" if kind == "buyer_msg" else ("green" if kind == "bind" else "blue"))
+            )
         )
         lines = [body]
         if extra.get("amount"):
@@ -211,6 +227,9 @@ class FeishuAppBot:
             lines.append(f"**审批工单**：`#{aid}`")
             lines.append("---")
             lines.append(f"💡 可直接回复：`同意 #{aid}` ｜ `拒绝 #{aid} 原因` ｜ `转人工 #{aid}`")
+        elif kind in ("handoff", "buyer_msg") and extra.get("buyer_id"):
+            lines.append("---")
+            lines.append("💡 **直接引用/回复本卡片打字**即可直达微信买家；发 `回复 内容` 发给当前会话，发 `恢复AI` 交还 AI 托管。")
         return {
             "config": {"wide_screen_mode": True},
             "header": {
@@ -260,6 +279,13 @@ class FeishuAppBot:
             )
             data = resp.json()
             if resp.status_code == 200 and data.get("code") == 0:
+                buyer_id = str((extra or {}).get("buyer_id") or "").strip()
+                sent_mid = str(((data.get("data") or {}).get("message_id")) or "").strip()
+                if buyer_id:
+                    if sent_mid:
+                        self.storage.link_feishu_message(sent_mid, buyer_id)
+                    if kind in ("handoff", "buyer_msg"):
+                        self.storage.set_setting("feishu_active_buyer_id", buyer_id)
                 return True, 200, ""
             return False, resp.status_code, f"code={data.get('code')} {data.get('msg') or resp.text[:160]}"
         except Exception as exc:
@@ -274,12 +300,13 @@ class FeishuAppBot:
         title: str,
         body: str,
         extra: dict[str, Any] | None = None,
+        link_buyer_id: str = "",
     ) -> None:
         try:
             tok = self._get_token_sync()
             card = self.build_card_content(kind=kind, title=title, body=body, extra=extra)
             with httpx.Client(timeout=8.0) as client:
-                client.post(
+                resp = client.post(
                     f"{self.BASE_URL}/im/v1/messages",
                     params={"receive_id_type": receive_id_type},
                     headers={"Authorization": f"Bearer {tok}"},
@@ -289,8 +316,32 @@ class FeishuAppBot:
                         "content": json.dumps(card, ensure_ascii=False),
                     },
                 )
+                if link_buyer_id and resp.status_code == 200:
+                    sent_mid = str((((resp.json().get("data")) or {}).get("message_id")) or "").strip()
+                    if sent_mid:
+                        self.storage.link_feishu_message(sent_mid, link_buyer_id)
         except Exception as exc:
             logger.warning("Feishu sync reply failed: %s", exc)
+
+    def _buyer_display_name(self, buyer_id: str) -> str:
+        s = self.storage.get_session(buyer_id)
+        if s and s.get("remark"):
+            return f"{s['remark']} ({mask_feishu_id(buyer_id)})"
+        return mask_feishu_id(buyer_id) or buyer_id
+
+    def _resolve_active_handoff_buyer(self) -> str:
+        """定位当前默认人工接管买家：优先最近活跃人工买家，其次唯一处于人工态的买家"""
+        active_id = self.storage.get_setting("feishu_active_buyer_id", "").strip()
+        if active_id:
+            s = self.storage.get_session(active_id)
+            if s and s.get("state") in (STATE_HUMAN_HANDOFF, STATE_WAITING_APPROVAL):
+                return active_id
+        handoffs = [s for s in self.storage.list_sessions() if s.get("state") == STATE_HUMAN_HANDOFF]
+        if handoffs:
+            return str(handoffs[0]["buyer_id"])
+        if active_id and self.storage.get_session(active_id):
+            return active_id
+        return ""
 
     def _build_status_summary_md(self) -> str:
         pending = self.storage.list_approvals(status="PENDING")
@@ -304,12 +355,18 @@ class FeishuAppBot:
             f"- **待人工接管会话**：{len(handoffs)} 个（审批挂起 {len(waiting)} 个）",
             f"- **待确认上门预约单**：{len(drafts)} 笔",
         ]
+        if handoffs:
+            lines.append("\n**人工接管中会话：**")
+            for s in handoffs[:5]:
+                label = s.get("remark") or mask_feishu_id(s["buyer_id"])
+                lines.append(f"• **{label}**（{s.get('handoff_reason') or '等待人工回复'}）")
+            lines.append("💡 长按引用买家卡片直接打字，或发 `回复 内容` / `回复 客户名 内容` 直达微信买家；发 `恢复AI` 交还 AI 托管。")
         if pending:
             lines.append("\n**待审批明细：**")
             for a in pending[:5]:
                 amt = float((a.get("payload") or {}).get("amount", 0) or 0)
                 lines.append(f"• `#{a['id']}` ¥{amt:.2f} — {a.get('summary', '')[:60]}")
-            lines.append("\n回复 `同意 #单号`、`拒绝 #单号 原因` 或 `转人工 #单号` 即可处理。")
+            lines.append("回复 `同意 #单号`、`拒绝 #单号 原因` 或 `转人工 #单号` 即可处理。")
         if drafts:
             lines.append("\n**待确认预约草稿：**")
             for b in drafts[:3]:
@@ -318,8 +375,50 @@ class FeishuAppBot:
                 )
         return "\n".join(lines)
 
+    def _execute_wechat_reply(
+        self,
+        *,
+        buyer_id: str,
+        text: str,
+        reply_target: str,
+        reply_type: str,
+    ) -> None:
+        if not self._reply_executor or not self._main_loop:
+            self._send_card_sync(
+                receive_id=reply_target,
+                receive_id_type=reply_type,
+                kind="handoff",
+                title="微信小店客服 · 回复通道未就绪",
+                body="后端回复执行器未初始化，请检查服务状态。",
+            )
+            return
+        fut = asyncio.run_coroutine_threadsafe(
+            self._reply_executor(buyer_id, text, auto_pause_ai=True),
+            self._main_loop,
+        )
+        try:
+            fut.result(timeout=15)
+            self.storage.set_setting("feishu_active_buyer_id", buyer_id)
+            label = self._buyer_display_name(buyer_id)
+            self._send_card_sync(
+                receive_id=reply_target,
+                receive_id_type=reply_type,
+                kind="bind",
+                title=f"已发送给微信买家 · {label}",
+                body=f"发送内容：{text[:300]}\n\n（已自动保持人工接管并同步写入 AI 记忆；继续引用本卡片可连发，发 `恢复AI` 交还 AI）",
+                link_buyer_id=buyer_id,
+            )
+        except Exception as exc:
+            self._send_card_sync(
+                receive_id=reply_target,
+                receive_id_type=reply_type,
+                kind="handoff",
+                title="微信小店客服 · 发送失败",
+                body=f"未能发送给 {self._buyer_display_name(buyer_id)}：{exc}",
+            )
+
     def _handle_incoming_message(self, data: Any) -> None:
-        """处理飞书长连接收到的单聊/群聊消息：自动绑定 open_id + 支持远程查询状态与审批"""
+        """处理飞书长连接收到的单聊/群聊消息：自动绑定 + 引用直回微信买家 + 远程审批与恢复 AI"""
         try:
             event = getattr(data, "event", None)
             if not event:
@@ -329,6 +428,8 @@ class FeishuAppBot:
             sender_id = getattr(sender, "sender_id", None) if sender else None
             open_id = str(getattr(sender_id, "open_id", "") or "").strip()
             msg_id = str(getattr(msg, "message_id", "") or "").strip()
+            parent_id = str(getattr(msg, "parent_id", "") or "").strip()
+            root_id = str(getattr(msg, "root_id", "") or "").strip()
             chat_id = str(getattr(msg, "chat_id", "") or "").strip()
             chat_type = str(getattr(msg, "chat_type", "") or "").strip()
             raw_content = str(getattr(msg, "content", "") or "")
@@ -364,15 +465,18 @@ class FeishuAppBot:
                     title="微信小店客服 · 飞书绑定成功",
                     body=(
                         "已自动绑定您的飞书账号（单聊直推模式）！\n\n"
-                        "后续有**大额退款待审批**或**买家要求转人工**时，将第一时间私聊推送卡片到您的手机。\n\n"
-                        "您随时可以发以下指令：\n"
-                        "• `状态` — 查看当前待审批、待人工与预约草稿\n"
-                        "• `同意 #1` / `拒绝 #1 原因` / `转人工 #1` — 直接在飞书完成审批"
+                        "后续有**大额退款待审批**或**买家转人工**时，将第一时间私聊推送卡片到您的手机。\n\n"
+                        "常用操作：\n"
+                        "• **引用/回复买家消息卡片直接打字** — 原样回复给该微信买家\n"
+                        "• `回复 内容` / `回复 客户名 内容` — 直接发消息给微信买家\n"
+                        "• `恢复AI` — 结束人工接管，交还 AI 托管\n"
+                        "• `状态` — 查看待审批、待人工与预约草稿\n"
+                        "• `同意 #1` / `拒绝 #1 原因` / `转人工 #1` — 远程退款审批"
                     ),
                 )
                 return
 
-            # 安全隔离：已绑定后，仅允许绑定本人操作远程审批与状态查询
+            # 安全隔离：已绑定后，仅允许绑定本人操作远程回复与审批
             if bound_id.startswith("ou_") and open_id != bound_id:
                 self._send_card_sync(
                     receive_id=reply_target,
@@ -383,7 +487,13 @@ class FeishuAppBot:
                 )
                 return
 
-            # 2. 主动发「绑定」：确认当前绑定并回传当前待办
+            # 检查是否引用了某个买家卡片
+            quoted_buyer_id = (
+                self.storage.resolve_feishu_message_buyer(parent_id)
+                or self.storage.resolve_feishu_message_buyer(root_id)
+            )
+
+            # 2. 主动发「绑定」
             if text in ("绑定", "重新绑定", "bind"):
                 self.bind_target(open_id, "open_id")
                 self._send_card_sync(
@@ -428,7 +538,125 @@ class FeishuAppBot:
                     )
                 return
 
-            # 4. 默认回复实时待办状态与快捷指令提示
+            # 4. 恢复 AI 托管指令（支持引用卡片发「恢复AI」，或发「恢复AI 客户名」）
+            m_resume = re.match(r"^(?:恢复ai|开启ai|结束接管|交还ai)(?:\s+(.+))?$", text, flags=re.IGNORECASE)
+            if m_resume and self._state_executor and self._main_loop:
+                arg = (m_resume.group(1) or "").strip()
+                target_buyer = quoted_buyer_id
+                if not target_buyer and arg:
+                    matched = self.storage.find_buyer_by_query(arg)
+                    target_buyer = str(matched["buyer_id"]) if matched else ""
+                if not target_buyer:
+                    target_buyer = self._resolve_active_handoff_buyer()
+                if not target_buyer:
+                    self._send_card_sync(
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                        kind="info",
+                        title="微信小店客服 · 未找到可恢复会话",
+                        body="当前没有处于人工接管中的会话；可发 `状态` 查看列表。",
+                    )
+                    return
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._state_executor(target_buyer, STATE_AI_ACTIVE, "飞书远程恢复AI", notify_buyer=True),
+                    self._main_loop,
+                )
+                try:
+                    fut.result(timeout=15)
+                    if self.storage.get_setting("feishu_active_buyer_id") == target_buyer:
+                        self.storage.set_setting("feishu_active_buyer_id", "")
+                    self._send_card_sync(
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                        kind="bind",
+                        title="微信小店客服 · 已恢复 AI 托管",
+                        body=f"已将 **{self._buyer_display_name(target_buyer)}** 切回 AI 自动托管，并已通知买家。",
+                    )
+                except Exception as exc:
+                    self._send_card_sync(
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                        kind="handoff",
+                        title="微信小店客服 · 恢复 AI 失败",
+                        body=f"原因：{exc}",
+                    )
+                return
+
+            # 5. 手动接管指令：接管 <客户备注或ID>
+            m_take = re.match(r"^(?:接管|人工接管)\s+(.+)$", text)
+            if m_take and self._state_executor and self._main_loop:
+                matched = self.storage.find_buyer_by_query(m_take.group(1).strip())
+                if not matched:
+                    self._send_card_sync(
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                        kind="info",
+                        title="微信小店客服 · 未找到客户",
+                        body=f"未匹配到客户「{m_take.group(1).strip()}」，请检查备注名或发 `状态` 查看。",
+                    )
+                    return
+                bid = str(matched["buyer_id"])
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._state_executor(bid, STATE_HUMAN_HANDOFF, "飞书远程人工接管", notify_buyer=False),
+                    self._main_loop,
+                )
+                fut.result(timeout=15)
+                self.storage.set_setting("feishu_active_buyer_id", bid)
+                self._send_card_sync(
+                    receive_id=reply_target,
+                    receive_id_type=reply_type,
+                    kind="bind",
+                    title=f"已接管 · {self._buyer_display_name(bid)}",
+                    body="AI 已暂停。直接引用本卡片打字或发 `回复 内容` 即可发给该微信买家。",
+                    link_buyer_id=bid,
+                )
+                return
+
+            # 6. 引用/回复某个买家卡片 -> 无需任何前缀，直接发送给对应微信买家（防串人！）
+            if quoted_buyer_id and text:
+                self._execute_wechat_reply(
+                    buyer_id=quoted_buyer_id,
+                    text=text,
+                    reply_target=reply_target,
+                    reply_type=reply_type,
+                )
+                return
+
+            # 7. 显式回复指令：`回复 内容` / `回复 客户名 内容` / `r 内容`
+            m_reply = re.match(r"^(?:回复|r|发给)\s+(.+)$", text, flags=re.IGNORECASE | re.DOTALL)
+            if m_reply:
+                rest = m_reply.group(1).strip()
+                target_buyer = ""
+                reply_body = rest
+                # 优先检查首词是否为指定客户备注/ID（如 `回复 管理员 好的马上安排`）
+                parts = rest.split(None, 1)
+                if len(parts) == 2:
+                    cand = self.storage.find_buyer_by_query(parts[0])
+                    if cand:
+                        target_buyer = str(cand["buyer_id"])
+                        reply_body = parts[1].strip()
+                if not target_buyer:
+                    target_buyer = self._resolve_active_handoff_buyer()
+                if not target_buyer:
+                    self._send_card_sync(
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                        kind="info",
+                        title="微信小店客服 · 请指定回复对象",
+                        body="当前没有活跃的人工接管会话。请使用 `回复 客户备注 内容`（如 `回复 管理员 好的`）或引用买家卡片回复。",
+                    )
+                    return
+                if not reply_body:
+                    return
+                self._execute_wechat_reply(
+                    buyer_id=target_buyer,
+                    text=reply_body,
+                    reply_target=reply_target,
+                    reply_type=reply_type,
+                )
+                return
+
+            # 8. 默认安全兜底（绝不误发给微信客户）：返回实时待办与回复引导
             self._send_card_sync(
                 receive_id=reply_target,
                 receive_id_type=reply_type,

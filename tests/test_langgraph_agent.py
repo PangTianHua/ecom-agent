@@ -1005,6 +1005,111 @@ class TestWorkbenchFeaturesV050(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(card["header"]["template"], "red")
             self.assertIn("同意 #3", card["elements"][0]["content"])
 
+            # 4. 飞书直接回复微信买家（引用回复防串人 + 按备注名回复 + 恢复AI + 闲聊防误发）
+            st.ensure_session("wx_buyer_a", channel="wechat")
+            st.update_session_remark("wx_buyer_a", "王总", "")
+            st.set_session_state("wx_buyer_a", STATE_HUMAN_HANDOFF, "人工接管")
+            st.ensure_session("wx_buyer_b", channel="wechat")
+            st.update_session_remark("wx_buyer_b", "李姐", "")
+            st.set_session_state("wx_buyer_b", STATE_HUMAN_HANDOFF, "人工接管")
+            st.link_feishu_message("om_card_a", "wx_buyer_a")
+            st.set_setting("feishu_active_buyer_id", "wx_buyer_b")
+
+            replied: list[tuple[str, str]] = []
+            state_changes: list[tuple[str, str]] = []
+
+            async def fake_reply(buyer_id: str, text: str, auto_pause_ai: bool = True):
+                replied.append((buyer_id, text))
+                return {"ok": True}
+
+            async def fake_state(buyer_id: str, state: str, reason: str = "", notify_buyer: bool = True):
+                state_changes.append((buyer_id, state))
+                st.set_session_state(buyer_id, state, reason)
+                return st.get_session(buyer_id)
+
+            loop = asyncio.new_event_loop()
+            import threading
+
+            t = threading.Thread(target=loop.run_forever, daemon=True)
+            t.start()
+            try:
+                bot._main_loop = loop
+                bot._reply_executor = fake_reply
+                bot._state_executor = fake_state
+                with patch.object(bot, "_send_card_sync", side_effect=fake_send):
+                    # 4a. 引用买家 A 的卡片直接打字（即使当前活跃会话是 B，也必须精准发给 A！）
+                    ev_quote = SimpleNamespace(
+                        event=SimpleNamespace(
+                            sender=SimpleNamespace(sender_id=SimpleNamespace(open_id="ou_admin_001")),
+                            message=SimpleNamespace(
+                                message_id="om_q1",
+                                parent_id="om_card_a",
+                                root_id="",
+                                chat_id="oc_p2p",
+                                chat_type="p2p",
+                                content='{"text":"王总您好，明天上午9点准时上门"}',
+                            ),
+                        )
+                    )
+                    bot._handle_incoming_message(ev_quote)
+                    self.assertEqual(replied[-1], ("wx_buyer_a", "王总您好，明天上午9点准时上门"))
+
+                    # 4b. 按客户备注名指定回复：`回复 李姐 马上为您安排`
+                    ev_named = SimpleNamespace(
+                        event=SimpleNamespace(
+                            sender=SimpleNamespace(sender_id=SimpleNamespace(open_id="ou_admin_001")),
+                            message=SimpleNamespace(
+                                message_id="om_q2",
+                                parent_id="",
+                                root_id="",
+                                chat_id="oc_p2p",
+                                chat_type="p2p",
+                                content='{"text":"回复 李姐 马上为您安排"}',
+                            ),
+                        )
+                    )
+                    bot._handle_incoming_message(ev_named)
+                    self.assertEqual(replied[-1], ("wx_buyer_b", "马上为您安排"))
+
+                    # 4c. 未引用卡片且非回复指令的随手打字 -> 绝不误发给任何客户
+                    before_cnt = len(replied)
+                    ev_casual = SimpleNamespace(
+                        event=SimpleNamespace(
+                            sender=SimpleNamespace(sender_id=SimpleNamespace(open_id="ou_admin_001")),
+                            message=SimpleNamespace(
+                                message_id="om_q3",
+                                parent_id="",
+                                root_id="",
+                                chat_id="oc_p2p",
+                                chat_type="p2p",
+                                content='{"text":"哈哈先测试一下"}',
+                            ),
+                        )
+                    )
+                    bot._handle_incoming_message(ev_casual)
+                    self.assertEqual(len(replied), before_cnt)
+
+                    # 4d. 引用卡片发「恢复AI」-> 精准恢复买家 A 的 AI 托管
+                    ev_res = SimpleNamespace(
+                        event=SimpleNamespace(
+                            sender=SimpleNamespace(sender_id=SimpleNamespace(open_id="ou_admin_001")),
+                            message=SimpleNamespace(
+                                message_id="om_q4",
+                                parent_id="om_card_a",
+                                root_id="",
+                                chat_id="oc_p2p",
+                                chat_type="p2p",
+                                content='{"text":"恢复AI"}',
+                            ),
+                        )
+                    )
+                    bot._handle_incoming_message(ev_res)
+                    self.assertEqual(state_changes[-1], ("wx_buyer_a", STATE_AI_ACTIVE))
+            finally:
+                loop.call_soon_threadsafe(loop.stop)
+                t.join(timeout=2)
+                loop.close()
+
     def test_v050_fastapi_kb_bookings_analytics_and_eval_flywheel(self) -> None:
         from dataclasses import replace
         from unittest.mock import patch

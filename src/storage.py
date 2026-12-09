@@ -128,6 +128,12 @@ class Storage:
                     value TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS feishu_msg_links (
+                    feishu_msg_id TEXT PRIMARY KEY,
+                    buyer_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             # 兼容已有老库：无损增量迁移新增列
@@ -586,6 +592,58 @@ class Storage:
                 """,
                 (key, value, ts),
             )
+
+    def link_feishu_message(self, feishu_msg_id: str, buyer_id: str) -> None:
+        mid = (feishu_msg_id or "").strip()
+        bid = (buyer_id or "").strip()
+        if not mid or not bid:
+            return
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO feishu_msg_links (feishu_msg_id, buyer_id, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(feishu_msg_id) DO UPDATE SET buyer_id = excluded.buyer_id, created_at = excluded.created_at
+                """,
+                (mid, bid, now_iso()),
+            )
+            conn.execute(
+                "DELETE FROM feishu_msg_links WHERE rowid NOT IN (SELECT rowid FROM feishu_msg_links ORDER BY rowid DESC LIMIT 500)"
+            )
+
+    def resolve_feishu_message_buyer(self, feishu_msg_id: str) -> str:
+        mid = (feishu_msg_id or "").strip()
+        if not mid:
+            return ""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT buyer_id FROM feishu_msg_links WHERE feishu_msg_id = ?",
+                (mid,),
+            ).fetchone()
+        return str(row["buyer_id"]) if row else ""
+
+    def find_buyer_by_query(self, query: str) -> dict[str, Any] | None:
+        """按客户备注名或 buyer_id 精确/模糊匹配会话（优先命中人工接管态）"""
+        q = (query or "").strip()
+        if not q:
+            return None
+        sessions = self.list_sessions()
+        # 按优先级排序：人工接管 > 待审批 > 最近活跃
+        sessions.sort(
+            key=lambda s: (
+                0 if s.get("state") == STATE_HUMAN_HANDOFF else (1 if s.get("state") == STATE_WAITING_APPROVAL else 2),
+            )
+        )
+        q_low = q.lower()
+        for s in sessions:
+            if (s.get("remark") or "").strip().lower() == q_low or (s.get("buyer_id") or "").lower() == q_low:
+                return s
+        for s in sessions:
+            rem = (s.get("remark") or "").strip().lower()
+            bid = (s.get("buyer_id") or "").lower()
+            if (rem and q_low in rem) or bid.startswith(q_low) or bid.endswith(q_low):
+                return s
+        return None
 
     # ---------------- 结构化上门预约 / 定制报价工单 ----------------
 

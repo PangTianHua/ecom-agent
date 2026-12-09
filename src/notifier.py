@@ -109,6 +109,7 @@ class StaffNotifier:
         summary: str,
         approval_id: int,
         amount: float = 0.0,
+        buyer_id: str = "",
     ) -> None:
         title = f"微信小店客服 · 高危退款待审批 (#{approval_id})"
         body = f"{buyer_label}：{summary}" if buyer_label not in summary else summary
@@ -117,7 +118,7 @@ class StaffNotifier:
             title=title,
             body=body,
             sound_file="/System/Library/Sounds/Glass.aiff",
-            extra={"approval_id": approval_id, "amount": amount, "buyer": buyer_label},
+            extra={"approval_id": approval_id, "amount": amount, "buyer": buyer_label, "buyer_id": buyer_id},
         )
 
     async def notify_handoff_required(
@@ -125,16 +126,53 @@ class StaffNotifier:
         *,
         buyer_label: str,
         reason: str,
+        buyer_id: str = "",
+        buyer_text: str = "",
     ) -> None:
         title = "微信小店买家请求人工接管"
-        body = f"{buyer_label}：{reason or '等待人工回复'}"
+        body = f"**客户**：{buyer_label}\n**原因**：{reason or '等待人工回复'}"
+        if buyer_text:
+            body += f"\n**买家消息**：{buyer_text[:300]}"
         await self._dispatch(
             kind="handoff",
             title=title,
             body=body,
             sound_file="/System/Library/Sounds/Ping.aiff",
-            extra={"buyer": buyer_label, "reason": reason},
+            extra={"buyer": buyer_label, "reason": reason, "buyer_id": buyer_id},
         )
+
+    async def notify_handoff_buyer_message(
+        self,
+        *,
+        buyer_id: str,
+        buyer_label: str,
+        text: str,
+    ) -> None:
+        """人工接管期间，将微信买家发来的每条新消息实时转发到飞书，支持直接引用回复直达微信"""
+        title = f"微信买家新消息 · {buyer_label}"
+        body = f"**买家说**：\n{text[:600]}"
+        tasks = []
+        if self.feishu_bot and self.feishu_bot.enabled:
+            tasks.append(
+                self.feishu_bot.send_alert_card(
+                    kind="buyer_msg",
+                    title=title,
+                    body=body,
+                    extra={"buyer": buyer_label, "buyer_id": buyer_id},
+                )
+            )
+        if self.alert_webhook_url:
+            tasks.append(
+                self._send_webhook(
+                    "buyer_msg",
+                    title,
+                    f"{buyer_label}：{text[:300]}",
+                    {"buyer": buyer_label, "buyer_id": buyer_id},
+                    target_url=self.alert_webhook_url,
+                )
+            )
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def send_test_notification(self) -> dict[str, Any]:
         """在工作台一键发送测试提醒（同时验证本机提示音、Webhook 与飞书自研应用私聊卡片）"""
