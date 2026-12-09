@@ -122,6 +122,12 @@ class Storage:
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_bookings_buyer_status ON service_bookings(buyer_id, status, id);
+
+                CREATE TABLE IF NOT EXISTS kv_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             # 兼容已有老库：无损增量迁移新增列
@@ -561,6 +567,25 @@ class Storage:
             item["detail"] = json.loads(item.pop("detail_json"))
             out.append(item)
         return out
+
+    # ---------------- 持久化配置项 (如飞书绑定 open_id) ----------------
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._conn() as conn:
+            row = conn.execute("SELECT value FROM kv_settings WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        ts = now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO kv_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, ts),
+            )
 
     # ---------------- 结构化上门预约 / 定制报价工单 ----------------
 

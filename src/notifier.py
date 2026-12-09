@@ -1,13 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import ipaddress
 import platform
 import shutil
-from typing import Any
+import time
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import httpx
+
+if TYPE_CHECKING:
+    from src.feishu_bot import FeishuAppBot
+
+
+def _sign_feishu_webhook(timestamp: str, secret: str) -> str:
+    """飞书自定义机器人官方 HMAC-SHA256 签名校验算法"""
+    string_to_sign = f"{timestamp}\n{secret}".encode("utf-8")
+    digest = hmac.new(string_to_sign, digestmod=hashlib.sha256).digest()
+    return base64.b64encode(digest).decode("utf-8")
 
 
 def _detect_webhook_channel(url: str) -> str:
@@ -58,9 +72,13 @@ class StaffNotifier:
         *,
         enable_local_os_notify: bool = True,
         alert_webhook_url: str = "",
+        alert_webhook_secret: str = "",
+        feishu_bot: FeishuAppBot | None = None,
     ) -> None:
         self.enable_local_os_notify = enable_local_os_notify
         self.alert_webhook_url = alert_webhook_url.strip()
+        self.alert_webhook_secret = alert_webhook_secret.strip()
+        self.feishu_bot = feishu_bot
         self._is_macos = platform.system() == "Darwin"
 
     @property
@@ -80,6 +98,8 @@ class StaffNotifier:
             "webhook_configured": bool(self.alert_webhook_url),
             "webhook_channel": self.webhook_channel,
             "webhook_host": host,
+            "webhook_signed": bool(self.alert_webhook_secret),
+            "feishu_app": self.feishu_bot.get_status() if self.feishu_bot else {"enabled": False},
         }
 
     async def notify_approval_required(
@@ -90,7 +110,7 @@ class StaffNotifier:
         approval_id: int,
         amount: float = 0.0,
     ) -> None:
-        title = f"高危退款待审批 (#{approval_id})"
+        title = f"微信小店客服 · 高危退款待审批 (#{approval_id})"
         body = f"{buyer_label}：{summary}" if buyer_label not in summary else summary
         await self._dispatch(
             kind="approval",
@@ -117,7 +137,7 @@ class StaffNotifier:
         )
 
     async def send_test_notification(self) -> dict[str, Any]:
-        """在工作台一键发送测试提醒（同时验证本机提示音与手机端 Webhook 通道）"""
+        """在工作台一键发送测试提醒（同时验证本机提示音、Webhook 与飞书自研应用私聊卡片）"""
         title = "微信小店客服 · 提醒通道测试"
         body = "这是一条来自智能客服工作台的测试强提醒。大额退款审批与买家转人工都会第一时间推送至此。"
         result: dict[str, Any] = {
@@ -127,6 +147,9 @@ class StaffNotifier:
             "webhook_ok": False,
             "webhook_status_code": 0,
             "webhook_error": "",
+            "feishu_app_configured": bool(self.feishu_bot and self.feishu_bot.enabled),
+            "feishu_app_ok": False,
+            "feishu_app_error": "",
         }
         if self.enable_local_os_notify and self._is_macos:
             await self._send_macos_alert(title, body, "/System/Library/Sounds/Glass.aiff")
@@ -138,6 +161,12 @@ class StaffNotifier:
             result["webhook_ok"] = ok
             result["webhook_status_code"] = code
             result["webhook_error"] = err
+        if self.feishu_bot and self.feishu_bot.enabled:
+            f_ok, _f_code, f_err = await self.feishu_bot.send_alert_card(
+                kind="test", title=title, body=body, extra={"source": "workbench_test"}
+            )
+            result["feishu_app_ok"] = f_ok
+            result["feishu_app_error"] = f_err
         return result
 
     async def _dispatch(
@@ -154,6 +183,8 @@ class StaffNotifier:
             tasks.append(self._send_macos_alert(title, body, sound_file))
         if self.alert_webhook_url:
             tasks.append(self._send_webhook(kind, title, body, extra, target_url=self.alert_webhook_url))
+        if self.feishu_bot and self.feishu_bot.enabled:
+            tasks.append(self.feishu_bot.send_alert_card(kind=kind, title=title, body=body, extra=extra))
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -211,21 +242,23 @@ class StaffNotifier:
         md_text = "\n".join(md_lines)
 
         if channel == "feishu":
-            return (
-                "json",
-                {
-                    "msg_type": "interactive",
-                    "card": {
-                        "header": {
-                            "title": {"tag": "plain_text", "content": f"{emoji} {title}"},
-                            "template": header_template,
-                        },
-                        "elements": [
-                            {"tag": "markdown", "content": md_text},
-                        ],
+            payload: dict[str, Any] = {
+                "msg_type": "interactive",
+                "card": {
+                    "header": {
+                        "title": {"tag": "plain_text", "content": f"{emoji} {title}"},
+                        "template": header_template,
                     },
+                    "elements": [
+                        {"tag": "markdown", "content": md_text},
+                    ],
                 },
-            )
+            }
+            if self.alert_webhook_secret:
+                ts = str(int(time.time()))
+                payload["timestamp"] = ts
+                payload["sign"] = _sign_feishu_webhook(ts, self.alert_webhook_secret)
+            return ("json", payload)
         if channel == "wecom":
             return (
                 "json",

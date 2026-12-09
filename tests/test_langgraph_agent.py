@@ -947,6 +947,64 @@ class TestWorkbenchFeaturesV050(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mode_s, "form")
         self.assertIn("desp", pl_s)
 
+        # 飞书自定义机器人 HMAC-SHA256 签名校验字段
+        n_signed = StaffNotifier(
+            enable_local_os_notify=False,
+            alert_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+            alert_webhook_secret="my_secret_key",
+        )
+        _, pl_signed = n_signed.build_webhook_request(channel="feishu", kind="handoff", title="测试", body="内容", extra={})
+        self.assertIn("timestamp", pl_signed)
+        self.assertIn("sign", pl_signed)
+        self.assertTrue(len(pl_signed["sign"]) > 20)
+
+    def test_feishu_app_bot_binding_owner_isolation_and_card(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from src.feishu_bot import FeishuAppBot, infer_receive_id_type
+
+        self.assertEqual(infer_receive_id_type("ou_1234567890"), "open_id")
+        self.assertEqual(infer_receive_id_type("oc_1234567890"), "chat_id")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Storage(Path(tmp) / "ecom_fs.db")
+            bot = FeishuAppBot(app_id="cli_test123456", app_secret="sec_dummy", storage=st)
+            sent: list[dict] = []
+
+            def fake_send(**kwargs):
+                sent.append(kwargs)
+
+            with patch.object(bot, "_send_card_sync", side_effect=fake_send):
+                # 1. 管理员首次发消息自动绑定 open_id
+                ev1 = SimpleNamespace(
+                    event=SimpleNamespace(
+                        sender=SimpleNamespace(sender_id=SimpleNamespace(open_id="ou_admin_001")),
+                        message=SimpleNamespace(message_id="om_1", chat_id="oc_p2p", chat_type="p2p", content='{"text":"绑定"}'),
+                    )
+                )
+                bot._handle_incoming_message(ev1)
+                self.assertEqual(bot.get_receive_target(), ("ou_admin_001", "open_id"))
+                self.assertIn("绑定成功", sent[-1]["title"])
+
+                # 2. 非绑定陌生人试图发消息 -> 拒绝且不覆盖绑定
+                ev2 = SimpleNamespace(
+                    event=SimpleNamespace(
+                        sender=SimpleNamespace(sender_id=SimpleNamespace(open_id="ou_stranger_999")),
+                        message=SimpleNamespace(message_id="om_2", chat_id="oc_p2p2", chat_type="p2p", content='{"text":"同意 #1"}'),
+                    )
+                )
+                bot._handle_incoming_message(ev2)
+                self.assertEqual(bot.get_receive_target(), ("ou_admin_001", "open_id"))
+                self.assertIn("访问受限", sent[-1]["title"])
+
+            # 3. 卡片结构校验
+            card = FeishuAppBot.build_card_content(
+                kind="approval", title="微信小店客服 · 高危退款待审批 (#3)", body="测试退款", extra={"approval_id": 3, "amount": 159.0}
+            )
+            self.assertEqual(card["header"]["template"], "red")
+            self.assertIn("同意 #3", card["elements"][0]["content"])
+
     def test_v050_fastapi_kb_bookings_analytics_and_eval_flywheel(self) -> None:
         from dataclasses import replace
         from unittest.mock import patch

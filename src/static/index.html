@@ -1360,6 +1360,12 @@
         const bks = a.bookings || {};
         const eq = data.embed_quota || {};
 
+        const fmtSec = ms => `${((Number(ms) || 0) / 1000).toFixed(2)}s`;
+        const fmtToolDur = ms => {
+          const v = Number(ms) || 0;
+          return v >= 1000 ? `${(v / 1000).toFixed(2)}s` : `${Math.round(v)}ms`;
+        };
+
         document.getElementById('analyticsKpiGrid').innerHTML = `
           <div class="kpi-card">
             <div class="kpi-label">AI 独立解决率</div>
@@ -1373,8 +1379,8 @@
           </div>
           <div class="kpi-card">
             <div class="kpi-label">AI 响应延迟 P50 / P95</div>
-            <div class="kpi-value" style="font-size:20px;">${escapeHtml(lat.p50_ms || 0)} / ${escapeHtml(lat.p95_ms || 0)} ms</div>
-            <div class="kpi-sub">平均 ${escapeHtml(lat.avg_ms || 0)}ms（样本 ${lat.samples || 0}）</div>
+            <div class="kpi-value" style="font-size:20px;">${fmtSec(lat.p50_ms)} / ${fmtSec(lat.p95_ms)}</div>
+            <div class="kpi-sub">平均 ${fmtSec(lat.avg_ms)}（样本 ${lat.samples || 0}）</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">累计对话消息</div>
@@ -1417,16 +1423,23 @@
                 <div class="bar-row">
                   <span class="bar-label" title="${escapeHtml(t.tool)}">${escapeHtml(t.tool)}</span>
                   <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:linear-gradient(90deg,#7c3aed,#c084fc);"></div></div>
-                  <span class="bar-val">${t.calls}次 · ${t.avg_ms}ms</span>
+                  <span class="bar-val">${t.calls}次 · ${fmtToolDur(t.avg_ms)}</span>
                 </div>
               `;
             }).join('')
           : '<div class="hint">暂无工具调用统计</div>';
 
         const nt = data.notify || {};
+        const fa = nt.feishu_app || {};
+        const feishuDesc = fa.enabled
+          ? (fa.bound
+              ? `✅ 已绑定「${escapeHtml(fa.bot_name || '飞书应用')}」(${escapeHtml(fa.receive_id_type)}: ${escapeHtml(fa.receive_id_masked)}) ｜ 长连接: ${fa.ws_connected ? '🟢 在线' : '🔴 断开'}`
+              : `🟡 已接入「${escapeHtml(fa.bot_name || '飞书应用')}」长连接 ${fa.ws_connected ? '🟢 在线' : '🔴 断开'}，<strong>待绑定</strong>（请在飞书私聊该机器人发一句「绑定」）`)
+          : '未配置 FEISHU_APP_ID';
         document.getElementById('notifyStatusBox').innerHTML = `
-          本机 macOS 强提醒：<strong>${nt.local_os_notify ? '✅ 已启用' : '关闭'}</strong> ｜
-          手机端 Webhook：<strong>${nt.webhook_configured ? `✅ 已接入 (${escapeHtml(nt.webhook_channel)} · ${escapeHtml(nt.webhook_host)})` : '⚠️ 未配置'}</strong>
+          <div>本机 macOS 强提醒：<strong>${nt.local_os_notify ? '✅ 已启用' : '关闭'}</strong></div>
+          <div style="margin-top:4px;">飞书自研应用（单聊直推 + 远程审批）：${feishuDesc}</div>
+          <div style="margin-top:4px;">群 Webhook 通道：<strong>${nt.webhook_configured ? `✅ 已接入 (${escapeHtml(nt.webhook_channel)} · ${escapeHtml(nt.webhook_host)})` : '未配置'}</strong></div>
         `;
 
         const ef = data.eval_flywheel || {};
@@ -1458,10 +1471,20 @@
       try {
         const res = await apiFetch('/api/staff/notify/test', { method: 'POST' });
         const data = await res.json();
-        const msg = data.webhook_configured
-          ? (data.webhook_ok ? `本机与手机 Webhook (${data.webhook_channel}) 测试发送成功！` : `本机已响铃，但 Webhook 发送失败：${data.webhook_error || data.webhook_status_code}`)
-          : '已触发本机提醒测试（当前未配置 ALERT_WEBHOOK_URL，填入飞书/企微/钉钉/Server酱即可推手机）。';
-        alert(msg);
+        const lines = [];
+        if (data.local_os_sent) lines.push('• 本机 macOS 提示音：✅ 已触发');
+        if (data.feishu_app_configured) {
+          lines.push(data.feishu_app_ok
+            ? '• 飞书自研应用私聊卡片：✅ 发送成功（请查看手机飞书）'
+            : `• 飞书自研应用私聊卡片：⚠️ ${data.feishu_app_error || '发送失败'}`);
+        }
+        if (data.webhook_configured) {
+          lines.push(data.webhook_ok
+            ? `• 群 Webhook (${data.webhook_channel})：✅ 发送成功`
+            : `• 群 Webhook：⚠️ ${data.webhook_error || data.webhook_status_code}`);
+        }
+        alert(lines.join('\n') || '测试完成');
+        await loadAnalytics(true);
       } catch (err) {
         showError('测试提醒发送失败：' + err.message);
       } finally {
