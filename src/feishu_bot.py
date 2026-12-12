@@ -58,6 +58,9 @@ class FeishuAppBot:
         approval_executor: Callable[[int, str, str], Any] | None = None,
         reply_executor: Callable[..., Any] | None = None,
         state_executor: Callable[..., Any] | None = None,
+        staff_ops_executor: Callable[[str, str], Any] | None = None,
+        staff_image_executor: Callable[[bytes, str, str], Any] | None = None,
+        staff_reset_executor: Callable[[str, bool], Any] | None = None,
     ) -> None:
         self.app_id = app_id.strip()
         self.app_secret = app_secret.strip()
@@ -66,6 +69,9 @@ class FeishuAppBot:
         self._approval_executor = approval_executor
         self._reply_executor = reply_executor
         self._state_executor = state_executor
+        self._staff_ops_executor = staff_ops_executor
+        self._staff_image_executor = staff_image_executor
+        self._staff_reset_executor = staff_reset_executor
 
         self._token: str = ""
         self._token_expire_at: float = 0.0
@@ -431,8 +437,27 @@ class FeishuAppBot:
                 body=f"未能发送给 {self._buyer_display_name(buyer_id)}：{exc}",
             )
 
+    def _download_feishu_image_sync(self, message_id: str, image_key: str) -> bytes | None:
+        """从飞书消息资源接口下载管理员发送的商品图片（限 10MB）"""
+        if not message_id or not image_key:
+            return None
+        try:
+            token = self._get_token_sync()
+            with httpx.Client(timeout=20.0) as client:
+                resp = client.get(
+                    f"{self.BASE_URL}/im/v1/messages/{message_id}/resources/{image_key}",
+                    params={"type": "image"},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                if resp.status_code != 200 or len(resp.content) > 10 * 1024 * 1024:
+                    return None
+                return resp.content
+        except Exception as exc:
+            logger.warning("Download Feishu image failed: %s", exc)
+            return None
+
     def _handle_incoming_message(self, data: Any) -> None:
-        """处理飞书长连接收到的单聊/群聊消息：自动绑定 + 引用直回微信买家 + 远程审批与恢复 AI"""
+        """处理飞书长连接收到的单聊/群聊消息：自动绑定 + 传图/自然语言商品运营 + 引用直回微信买家 + 远程审批"""
         try:
             event = getattr(data, "event", None)
             if not event:
@@ -442,6 +467,7 @@ class FeishuAppBot:
             sender_id = getattr(sender, "sender_id", None) if sender else None
             open_id = str(getattr(sender_id, "open_id", "") or "").strip()
             msg_id = str(getattr(msg, "message_id", "") or "").strip()
+            msg_type = str(getattr(msg, "message_type", "") or "text").strip().lower()
             parent_id = str(getattr(msg, "parent_id", "") or "").strip()
             root_id = str(getattr(msg, "root_id", "") or "").strip()
             chat_id = str(getattr(msg, "chat_id", "") or "").strip()
@@ -456,6 +482,7 @@ class FeishuAppBot:
                 self._seen_msg_ids.append(msg_id)
 
             text = ""
+            parsed: dict[str, Any] = {}
             try:
                 parsed = json.loads(raw_content)
                 text = str(parsed.get("text") or "").strip()
@@ -481,16 +508,15 @@ class FeishuAppBot:
                         "已自动绑定您的飞书账号（单聊直推模式）！\n\n"
                         "后续有**大额退款待审批**或**买家转人工**时，将第一时间私聊推送卡片到您的手机。\n\n"
                         "常用操作：\n"
-                        "• **引用/回复买家消息卡片直接打字** — 原样回复给该微信买家\n"
-                        "• `回复 内容` / `回复 客户名 内容` — 直接发消息给微信买家\n"
-                        "• `恢复AI` — 结束人工接管，交还 AI 托管\n"
-                        "• `状态` — 查看待审批、待人工与预约草稿\n"
-                        "• `同意 #1` / `拒绝 #1 原因` / `转人工 #1` — 远程退款审批"
+                        "• **直接发自然语言**（如 `查商品` / `下架 xxx` / `帮我上架一款蓝牙耳机`）— AI 商品运营助手\n"
+                        "• **直接发送商品图片** — 自动上传微信图床并暂存（满 3 张即可一键发新品）\n"
+                        "• **引用买家卡片直接打字** 或 `回复 内容` — 原样回复给微信买家\n"
+                        "• `恢复AI` / `接管` / `状态` / `同意 #1` — 远程客服与审批管理"
                     ),
                 )
                 return
 
-            # 安全隔离：已绑定后，仅允许绑定本人操作远程回复与审批
+            # 安全隔离：已绑定后，仅允许绑定本人操作远程回复、审批与商品上下架
             if bound_id.startswith("ou_") and open_id != bound_id:
                 self._send_card_sync(
                     receive_id=reply_target,
@@ -501,13 +527,64 @@ class FeishuAppBot:
                 )
                 return
 
+            # 1.5 管理员直接发图片：自动下载并上传微信小店图床，暂存待上架新品
+            if msg_type == "image" and self._staff_image_executor and self._main_loop:
+                image_key = str(parsed.get("image_key") or "").strip()
+                img_bytes = self._download_feishu_image_sync(msg_id, image_key)
+                if not img_bytes:
+                    self._send_card_sync(
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                        kind="handoff",
+                        title="商品图片上传失败",
+                        body="未能从飞书下载到原图（请确认图片小于 10MB 且应用已开启图片读取权限）。",
+                    )
+                    return
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._staff_image_executor(img_bytes, f"feishu_{image_key[:10]}.jpg", open_id),
+                    self._main_loop,
+                )
+                try:
+                    up = fut.result(timeout=35)
+                    if up.get("ok"):
+                        cnt = int(up.get("staged_count", 1))
+                        ready_tip = (
+                            "主图数量已达标（≥3 张），直接告诉我商品信息（名称/售价/库存等）即可一键发布上架！"
+                            if cnt >= 3
+                            else f"微信小店至少需要 3 张主图，还差 **{3 - cnt} 张**，请继续发送商品图。"
+                        )
+                        self._send_card_sync(
+                            receive_id=reply_target,
+                            receive_id_type=reply_type,
+                            kind="bind",
+                            title=f"商品图已入库微信图床（{cnt}/3+）",
+                            body=f"图片尺寸：`{up.get('width')}x{up.get('height')}`\n\n{ready_tip}\n（发送 `清空暂存图` 可重传）",
+                        )
+                    else:
+                        self._send_card_sync(
+                            receive_id=reply_target,
+                            receive_id_type=reply_type,
+                            kind="handoff",
+                            title="上传微信图床失败",
+                            body=str(up.get("errmsg") or "未知错误"),
+                        )
+                except Exception as exc:
+                    self._send_card_sync(
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                        kind="handoff",
+                        title="上传微信图床超时/异常",
+                        body=f"执行异常：`{exc}`",
+                    )
+                return
+
             # 检查是否引用了某个买家卡片
             quoted_buyer_id = (
                 self.storage.resolve_feishu_message_buyer(parent_id)
                 or self.storage.resolve_feishu_message_buyer(root_id)
             )
 
-            # 2. 主动发「绑定」
+            # 2. 主动发「绑定」 / 「重置运营」 / 「清空暂存图」
             if text in ("绑定", "重新绑定", "bind"):
                 self.bind_target(open_id, "open_id")
                 self._send_card_sync(
@@ -517,6 +594,31 @@ class FeishuAppBot:
                     title="微信小店客服 · 绑定已确认",
                     body="当前账号已处于绑定状态。\n\n" + self._build_status_summary_md(),
                 )
+                return
+
+            if text in ("重置运营", "新商品", "清空暂存图", "清空图片") and self._staff_reset_executor and self._main_loop:
+                clear_imgs = True
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._staff_reset_executor(open_id, clear_imgs),
+                    self._main_loop,
+                )
+                try:
+                    info = fut.result(timeout=10)
+                    self._send_card_sync(
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                        kind="info",
+                        title="商品运营会话已重置",
+                        body=f"已开启新一轮商品运营上下文（epoch={info.get('epoch')}），清空暂存图 `{info.get('cleared_images', 0)}` 张。",
+                    )
+                except Exception as exc:
+                    self._send_card_sync(
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                        kind="handoff",
+                        title="重置运营会话失败",
+                        body=f"原因：`{exc}`",
+                    )
                 return
 
             # 3. 远程审批指令：同意 #1 / 拒绝 #1 原因 / 转人工 #1
@@ -706,7 +808,35 @@ class FeishuAppBot:
                 )
                 return
 
-            # 8. 默认安全兜底（绝不误发给微信客户）：返回实时待办与回复引导
+            # 8. 其余自然语言消息：接入管理员专属「商品运营 AI 助手」（支持上下架/多轮补全发新品，绝不误发微信买家）
+            if text and self._staff_ops_executor and self._main_loop:
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._staff_ops_executor(open_id, text),
+                    self._main_loop,
+                )
+                try:
+                    ops_res = fut.result(timeout=90)
+                    reply_md = str(ops_res.get("reply") or "操作已处理完成。")
+                    tools_used = [t.get("tool", "") for t in (ops_res.get("tool_calls") or []) if t.get("tool")]
+                    footer = f"\n\n---\n工具轨迹：`{' → '.join(tools_used)}`" if tools_used else ""
+                    self._send_card_sync(
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                        kind="bind",
+                        title="微信小店 · AI 商品运营助手",
+                        body=reply_md + footer,
+                    )
+                except Exception as exc:
+                    self._send_card_sync(
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                        kind="handoff",
+                        title="AI 商品运营助手执行异常",
+                        body=f"处理指令时出现异常：`{exc}`\n（如需查看客服待办可发 `状态`）",
+                    )
+                return
+
+            # 9. 未启用运营助手时的默认安全兜底：返回实时待办
             self._send_card_sync(
                 receive_id=reply_target,
                 receive_id_type=reply_type,
@@ -730,11 +860,14 @@ class FeishuAppBot:
 
                 # 为飞书长连接线程绑定独立事件循环，避免与 Uvicorn 主循环冲突
                 ws_mod.loop = thread_loop
-                event_handler = (
+                builder = (
                     lark.EventDispatcherHandler.builder("", "")
                     .register_p2_im_message_receive_v1(self._handle_incoming_message)
-                    .build()
                 )
+                # 静默忽略已读回执事件，消除无害的 processor not found 日志噪音
+                if hasattr(builder, "register_p2_im_message_message_read_v1"):
+                    builder = builder.register_p2_im_message_message_read_v1(lambda _d: None)
+                event_handler = builder.build()
                 ws_client = lark.ws.Client(
                     self.app_id,
                     self.app_secret,

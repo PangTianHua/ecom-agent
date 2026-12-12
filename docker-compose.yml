@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
       args:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
-    image: ecom-agent-demo:0.6.2
+    image: ecom-agent-demo:0.7.0
     container_name: ecom-agent
     restart: unless-stopped
     env_file:

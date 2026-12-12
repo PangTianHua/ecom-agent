@@ -69,6 +69,29 @@ BASE_SYSTEM_PROMPT = """你是一位专业、亲切、克制的微信小店智�
 """
 
 
+STAFF_OPS_SYSTEM_PROMPT = """你是本店管理员专属的「微信小店商品运营 AI 助手」（当前身份：已鉴权的商家管理员，不是买家客服）。
+
+核心能力与工作流：
+1. **查看与上下架已有商品（一次直达）**：
+   - 当管理员要求查看商品、上架或下架已有商品时，先调 `staff_list_products` 精准定位 `product_id`（若管理员已给出 `product_id` 可直接查详情或操作）。
+   - 明确目标商品后，直接一次调用 `staff_list_product`（上架）或 `staff_delist_product`（下架），无需二次反问确认，完成后立即汇报 `product_id`、商品名与最新状态。
+2. **自然语言创建并发布新品（尽量自动填满 + 缺项主动追问）**：
+   - 第一步：先调用 `staff_search_categories` 核实本店已开通的可发品叶子类目，再调 `staff_get_category_rule` 拿到该类目的全部必填属性（含单选枚举值）、选填属性、销售属性以及店铺默认运费模板与默认售后地址。
+   - 第二步：尽可能多填、自动补齐所有合理字段：
+     * 运费模板与售后地址：默认自动使用店铺默认运费模板和默认地址，无需询问管理员；
+     * 品牌与服务：若管理员未指定品牌且类目不限品牌，自动用无品牌 `brand_id="2100000000"`，自动开启 `seven_day_return=1`；
+     * 标题、短标题、详情卖点描述、售后说明、合理商品属性（产地中国大陆、材质、包装清单、保修期、通用技术规格等）：尽量根据商品定位自动生成专业、详尽、合规的内容，且单选类属性必须严格选用 `staff_get_category_rule` 返回的合法枚举值！
+   - 第三步：**遇到自己无法确定或微信小店硬性缺失的信息时，主动向管理员追问**（把缺失项合并成简明编号清单一次问完，不要反复挤牙膏）：
+     * 例如：管理员还没定 **售价 / 库存 / SKU 规格**；
+     * 或者：**商品主图不足 3 张**（微信小店硬性要求 ≥3 张不重复主图）——提醒管理员直接在飞书把图片发给你（或在管理台上传），发满 3 张后你会自动收到并继续发布；
+     * 或者：所选类目超出店铺已开通范围、或涉及必须由管理员提供的真实品牌/3C 资质证书号。
+   - 第四步：只要核心信息（商品定位、售价、库存、≥3 张主图、已开通类目与必填属性）齐备，**直接调用 `staff_create_product` 一步创建并提审上架**（`listing=1`，除非管理员明确说“先存草稿”则传 `listing=0`）。
+3. **汇报风格**：
+   - 简洁、结构清晰、面向商家老板汇报（可用简洁的换行和项目符号，不要输出思考过程 `<think>`）。
+   - 发品成功后清晰列出：`product_id`、标题、类目、SKU 售价与库存、已自动填充的属性数量、使用的默认运费模板与地址、审核状态，并提示后续随时可说「下架 <product_id>」或「上架 <product_id>」。
+"""
+
+
 class LangGraphEcomAgent:
     """
     基于最新版 LangGraph v1.x 的微信小店智能客服 Agent 核心引擎：
@@ -260,42 +283,44 @@ class LangGraphEcomAgent:
         text = str(state.get("user_input") or "").strip()
         trace = list(state.get("graph_trace") or []) + ["ingress_guard"]
 
-        # 1. 代码级红线硬护栏（0 Token 秒级转人工，不可被 Prompt 注入绕过）
-        hit_kw = self.policy.check_ingress_redline(text)
-        if hit_kw:
-            return {
-                "intent": "handoff",
-                "handoff_reason": f"命中红线/转人工硬护栏：{hit_kw}",
-                "model_used": "guardrail",
-                "graph_trace": trace,
-            }
+        # 商家运维模式跳过买家红线硬护栏与买家遗忘权，直接进入 LLM 推理
+        if ctx.actor_role not in ("staff", "admin"):
+            # 1. 代码级红线硬护栏（0 Token 秒级转人工，不可被 Prompt 注入绕过）
+            hit_kw = self.policy.check_ingress_redline(text)
+            if hit_kw:
+                return {
+                    "intent": "handoff",
+                    "handoff_reason": f"命中红线/转人工硬护栏：{hit_kw}",
+                    "model_used": "guardrail",
+                    "graph_trace": trace,
+                }
 
-        # 2. 买家遗忘权（当买家主动要求忘记/别记个人信息时，立即清空长期记忆并安抚）
-        if self.policy.is_forget_memory_request(text):
-            cleared = self.memory_store.clear_buyer(ctx.buyer_id)
-            reply = (
-                "好的，已经为您清空了之前保存的业务偏好记录，请放心！"
-                "本店不会保存您的手机号、门牌号等敏感隐私。请问今天有什么可以帮您？"
-            )
-            return {
-                "intent": "chitchat",
-                "memory_cleared_by_buyer": True,
-                "final_reply": reply,
-                "model_used": "privacy_guard",
-                "messages": [AIMessage(content=reply)],
-                "tool_audit_log": [
-                    {
-                        "tool": "clear_buyer_memory",
-                        "domain": "privacy",
-                        "permission": "L4_CONTROL",
-                        "args": {},
-                        "status": "ok",
-                        "duration_ms": 0.0,
-                        "result_preview": f"cleared={cleared}",
-                    }
-                ],
-                "graph_trace": trace,
-            }
+            # 2. 买家遗忘权（当买家主动要求忘记/别记个人信息时，立即清空长期记忆并安抚）
+            if self.policy.is_forget_memory_request(text):
+                cleared = self.memory_store.clear_buyer(ctx.buyer_id)
+                reply = (
+                    "好的，已经为您清空了之前保存的业务偏好记录，请放心！"
+                    "本店不会保存您的手机号、门牌号等敏感隐私。请问今天有什么可以帮您？"
+                )
+                return {
+                    "intent": "chitchat",
+                    "memory_cleared_by_buyer": True,
+                    "final_reply": reply,
+                    "model_used": "privacy_guard",
+                    "messages": [AIMessage(content=reply)],
+                    "tool_audit_log": [
+                        {
+                            "tool": "clear_buyer_memory",
+                            "domain": "privacy",
+                            "permission": "L4_CONTROL",
+                            "args": {},
+                            "status": "ok",
+                            "duration_ms": 0.0,
+                            "result_preview": f"cleared={cleared}",
+                        }
+                    ],
+                    "graph_trace": trace,
+                }
 
         # 3. 日级 Token 预算熔断检查或未配置 LLM Key -> 降级规则引擎
         budget_exceeded = bool(self.budget_checker and self.budget_checker())
@@ -327,6 +352,13 @@ class LangGraphEcomAgent:
     ) -> dict[str, Any]:
         ctx = runtime.context
         trace = list(state.get("graph_trace") or []) + ["memory_load"]
+        if ctx.actor_role in ("staff", "admin"):
+            return {
+                "long_term_memories": [],
+                "image_analysis": "",
+                "tool_audit_log": list(state.get("tool_audit_log") or []),
+                "graph_trace": trace,
+            }
         memories = self.memory_store.list_buyer_memories(ctx.buyer_id, include_expired=False)
         audits = list(state.get("tool_audit_log") or [])
 
@@ -379,6 +411,7 @@ class LangGraphEcomAgent:
             text,
             card=ctx.incoming_card,
             image_analysis=str(state.get("image_analysis") or ""),
+            actor_role=ctx.actor_role,
         )
         allowed_tools = self.policy.select_allowed_tools(intent, ctx.actor_role, self.registry)
         trace = list(state.get("graph_trace") or []) + [f"intent_router({intent})"]
@@ -393,6 +426,21 @@ class LangGraphEcomAgent:
         state: EcomGraphState,
         ctx: BuyerRuntimeContext,
     ) -> str:
+        if ctx.actor_role in ("staff", "admin"):
+            parts = [STAFF_OPS_SYSTEM_PROMPT]
+            staged = list(ctx.staged_images or ())
+            if staged:
+                parts.append(
+                    f"【当前已暂存的微信图床商品图：共 {len(staged)} 张（已达标）】\n"
+                    f"重要：调用 `staff_create_product` 时请**省略 `head_imgs` 参数**，后端会自动注入这 {len(staged)} 张永久图床链接（切勿手工抄写长 URL）。"
+                )
+            else:
+                parts.append(
+                    "【当前已暂存的微信图床商品图：0 张】\n"
+                    "若管理员要求新建上架新品且未提供图片 URL，请告知管理员直接在飞书发图或去工作台「商品运营」上传至少 3 张商品图。"
+                )
+            return "\n\n".join(parts)
+
         parts = [BASE_SYSTEM_PROMPT]
         intent = state.get("intent", "presales")
         card = ctx.incoming_card
@@ -435,10 +483,11 @@ class LangGraphEcomAgent:
         sys_msg = SystemMessage(content=self._build_system_prompt(state, ctx))
         prompt_messages: list[BaseMessage] = [sys_msg, *history_msgs]
 
-        # 达到最大工具轮次后不再绑定工具，强制模型总结作答
+        # 达到最大工具轮次后不再绑定工具，强制模型总结作答（商家运维发品允许最多 6 轮串联查类目/规则/发品）
+        effective_max_rounds = max(self.max_tool_rounds, 6) if ctx.actor_role in ("staff", "admin") else self.max_tool_rounds
         tool_schemas = (
             self.registry.export_openai_tools(allowed_tools)
-            if (allowed_tools and rounds < self.max_tool_rounds)
+            if (allowed_tools and rounds < effective_max_rounds)
             else []
         )
         runnable = (
@@ -461,7 +510,7 @@ class LangGraphEcomAgent:
             usage_acc["rounds"] += 1
 
             # 达到最大工具轮次后强制剥离任何幻觉 tool_calls，杜绝无限循环与 Checkpoint 悬挂 tool_calls
-            effective_tool_calls = list(ai_msg.tool_calls or []) if rounds < self.max_tool_rounds else []
+            effective_tool_calls = list(ai_msg.tool_calls or []) if rounds < effective_max_rounds else []
 
             # 兜底：若因 <think> 截断导致无 tool_calls 且正文为空（含 rounds==0 场景），补发一次无工具纯中文总结
             if not effective_tool_calls and not strip_thinking_tags(extract_text_content(ai_msg.content)):
@@ -506,7 +555,9 @@ class LangGraphEcomAgent:
     ) -> Literal["fallback_node", "sandbox_tool_gateway", "post_process"]:
         if state.get("llm_failed_error"):
             return "fallback_node"
-        if int(state.get("tool_rounds") or 0) >= self.max_tool_rounds:
+        if int(state.get("tool_rounds") or 0) >= max(self.max_tool_rounds, 6):
+            return "post_process"
+        if state.get("intent") != "merchant_ops" and int(state.get("tool_rounds") or 0) >= self.max_tool_rounds:
             return "post_process"
 
         messages = state.get("messages") or []
@@ -635,7 +686,13 @@ class LangGraphEcomAgent:
             decision = item["decision"]
             idem_target = ""
             if spec.idempotent:
-                idem_target = str(tc_args.get("aftersale_order_id") or tc_args.get("order_id") or "")
+                idem_target = str(
+                    tc_args.get("aftersale_order_id")
+                    or tc_args.get("order_id")
+                    or tc_args.get("product_id")
+                    or tc_args.get("title")
+                    or ""
+                )
             return await self.sandbox.execute(
                 tool_name=spec.name,
                 domain=spec.domain.value,
@@ -1011,16 +1068,24 @@ class LangGraphEcomAgent:
         runtime: Runtime[BuyerRuntimeContext],
     ) -> dict[str, Any]:
         trace = list(state.get("graph_trace") or []) + ["post_process"]
+        ctx = runtime.context
         raw = str(state.get("final_reply") or "")
         cleaned = strip_thinking_tags(raw)
         if not cleaned:
-            cleaned = "您好，我已收到您的消息，请问具体想了解哪款商品或订单呢？"
+            cleaned = (
+                "操作已完成，请查看最新商品状态。"
+                if ctx.actor_role in ("staff", "admin")
+                else "您好，我已收到您的消息，请问具体想了解哪款商品或订单呢？"
+            )
         audits = list(state.get("tool_audit_log") or [])
-        validated, rewrote_fake_handoff = self.policy.validate_output_compliance(
-            cleaned,
-            audits,
-            handoff_reason=str(state.get("handoff_reason") or ""),
-        )
+        if ctx.actor_role in ("staff", "admin"):
+            validated, rewrote_fake_handoff = cleaned, False
+        else:
+            validated, rewrote_fake_handoff = self.policy.validate_output_compliance(
+                cleaned,
+                audits,
+                handoff_reason=str(state.get("handoff_reason") or ""),
+            )
         if rewrote_fake_handoff:
             trace.append("guard_rewrite(fake_handoff)")
             audits.append(
@@ -1059,7 +1124,7 @@ class LangGraphEcomAgent:
         trace = list(state.get("graph_trace") or []) + ["memory_save"]
         saved_updates: list[dict[str, Any]] = []
 
-        if not state.get("memory_cleared_by_buyer"):
+        if ctx.actor_role not in ("staff", "admin") and not state.get("memory_cleared_by_buyer"):
             slots = extract_objective_slots(str(state.get("user_input") or ""))
             for slot in slots:
                 saved = self.memory_store.put_slot(

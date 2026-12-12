@@ -19,8 +19,8 @@ class ChannelAdapter(ABC):
         """向买家发送文本消息"""
 
     @abstractmethod
-    async def list_products(self) -> list[dict[str, Any]]:
-        """获取店铺商品列表"""
+    async def list_products(self, status: int | None = 5, page_size: int = 20) -> list[dict[str, Any]]:
+        """获取店铺商品列表（默认 status=5 仅查在售；传 None 查全部状态供商家运维）"""
 
     @abstractmethod
     async def get_product_stock(self, product_id: str) -> dict[str, Any]:
@@ -49,3 +49,37 @@ class ChannelAdapter(ABC):
     async def download_media(self, media_id: str) -> bytes | None:
         """按 media_id 下载买家发送的临时图片素材（默认不支持，由真实微信小店适配器覆写）"""
         return None
+
+    # ---- 商家商品运营管理能力（staff / admin 专属）----
+
+    async def get_product_detail(self, product_id: str, data_type: int = 3) -> dict[str, Any]:
+        """查询商品线上+草稿完整详情（含 status / edit_status / 类目 / 属性 / SKU）"""
+        return await self.get_product_stock(product_id)
+
+    async def list_product(self, product_id: str) -> dict[str, Any]:
+        """上架已有商品（默认不支持，由具体渠道覆写）"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持商品上架"}
+
+    async def delist_product(self, product_id: str) -> dict[str, Any]:
+        """下架已有商品（默认不支持，由具体渠道覆写）"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持商品下架"}
+
+    async def list_authorized_categories(self, keyword: str = "") -> list[dict[str, Any]]:
+        """查询店铺已开通的可发品叶子类目（含三级类目链与关键词筛选）"""
+        return []
+
+    async def get_category_rule(self, cat_id: str) -> dict[str, Any]:
+        """查询指定叶子类目的发品规则（必填属性/可选属性/销售属性/保证金/品牌限制/资质要求）"""
+        return {"ok": False, "errmsg": "当前渠道暂不支持查询类目规则"}
+
+    async def get_default_logistics_and_address(self) -> dict[str, Any]:
+        """查询店铺默认运费模板与默认发货/售后地址"""
+        return {"default_template": None, "templates": [], "default_address": None, "addresses": []}
+
+    async def upload_product_image(self, image_bytes: bytes, filename: str = "product.png") -> dict[str, Any]:
+        """上传商品主图/详情图至平台图床，返回永久 img_url"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持上传商品图片"}
+
+    async def create_product(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """新建并发布商品（支持自动补齐默认运费模板、售后地址、无品牌等字段）"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持新建商品"}

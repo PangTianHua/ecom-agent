@@ -130,8 +130,8 @@ def build_chat_model(
     base_url: str,
     model: str,
     temperature: float = 0.15,
-    max_tokens: int = 1200,
-    timeout: float = 35.0,
+    max_tokens: int = 4096,
+    timeout: float = 45.0,
 ) -> ChatOpenAICompatible:
     return ChatOpenAICompatible(
         model=model,

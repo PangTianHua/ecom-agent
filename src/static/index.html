@@ -147,6 +147,7 @@
       <button id="tabBtnStaff" class="tab-btn" onclick="switchTab('staff', this)">2. 人工接管 · 审批与预约 <span id="staffTabBadge" class="unread-dot" style="display:none;margin-left:4px;">0</span></button>
       <button id="tabBtnKb" class="tab-btn" onclick="switchTab('kb', this)">3. 在线知识库管理</button>
       <button id="tabBtnAnalytics" class="tab-btn" onclick="switchTab('analytics', this)">4. 运营看板 &amp; 手机提醒</button>
+      <button id="tabBtnProducts" class="tab-btn" onclick="switchTab('products', this)">5. 商品上下架 &amp; AI发品</button>
     </div>
 
     <!-- Tab 1: 模拟买家 -->
@@ -335,6 +336,60 @@
           </h2>
           <div class="hint">在聊天记录任意消息旁点击「🧪 沉淀评测」，即可脱敏写入 <code>data/custom_badcases.json</code>，执行 <code>uv run python eval/run_eval.py --mode offline --include-custom</code> 一键防回归。</div>
           <div id="badcaseList" style="max-height:240px;overflow-y:auto;"><div class="hint">暂无沉淀用例</div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 5: 商品上下架 & AI 商品运营助手 -->
+    <div id="tab-products" class="panel panel-products">
+      <div class="grid-2" style="display:grid;grid-template-columns:1.05fr 1.15fr;gap:14px;">
+        <div class="card">
+          <h2>
+            <span>🛍️ 店铺全状态商品列表</span>
+            <span class="row">
+              <button class="btn" onclick="loadStaffProducts()">刷新商品</button>
+              <button class="btn" onclick="loadAuthorizedCategories()">查看已开通类目</button>
+            </span>
+          </h2>
+          <div class="hint">展示在售、自主下架、售罄及草稿商品；管理员点击「上架 / 下架」一步直达微信小店接口并自动刷新缓存。</div>
+          <div id="staffProductsList" style="max-height:420px;overflow-y:auto;margin-top:8px;"><div class="hint">点击「刷新商品」加载...</div></div>
+          <div id="staffCategoriesBox" style="margin-top:12px;display:none;max-height:180px;overflow-y:auto;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;font-size:12px;"></div>
+        </div>
+
+        <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+          <h2>
+            <span>🤖 AI 商品运营助手（自然语言上下架 / 多轮追问发新品）</span>
+            <span class="row">
+              <button class="btn" onclick="resetStaffOps()">重置会话</button>
+            </span>
+          </h2>
+          <div class="hint">支持和飞书私聊完全一致的能力：直接说「把 xx 下架」「帮我上架一款 240W 数显数据线，售价 39.9，库存 50」，缺信息时 AI 会主动向你追问；发新品前请先上传至少 3 张商品主图。</div>
+
+          <div style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;">
+            <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
+              <strong style="font-size:13px;">📷 商品主图暂存区（微信图床）：<span id="stagedImgCount" style="color:#38bdf8;">0</span> / 3+ 张</strong>
+              <span class="row">
+                <input id="staffImgFileInput" type="file" accept="image/png,image/jpeg,image/webp" multiple style="font-size:12px;max-width:200px;" onchange="uploadSelectedStaffImages()" />
+                <button class="btn" onclick="clearStagedStaffImages()">清空暂存图</button>
+              </span>
+            </div>
+            <div id="stagedImgList" class="hint" style="margin-top:6px;word-break:break-all;">尚未上传暂存图（也可直接在飞书发图给机器人，自动同步入库微信图床）</div>
+          </div>
+
+          <div id="staffOpsChatBox" style="height:290px;overflow-y:auto;background:#0b1220;border:1px solid #1e293b;border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px;">
+            <div class="hint">试试快捷指令或直接输入商品需求，例如：「帮我查一下店铺所有商品」</div>
+          </div>
+
+          <div class="row" style="flex-wrap:wrap;gap:6px;">
+            <button class="btn" onclick="quickStaffOps('查看当前店铺全部商品状态')">查看全部商品</button>
+            <button class="btn" onclick="quickStaffOps('查看本店已开通的电子数码类目')">查看已开通电子类目</button>
+            <button class="btn" onclick="quickStaffOps('我想用已暂存的主图上架一款新电子产品，先帮我看下需要填哪些信息')">引导发布新品</button>
+          </div>
+
+          <div class="row" style="gap:8px;">
+            <input id="staffOpsInput" type="text" placeholder="输入商品运维指令，如：把开荒保洁下架 / 上架一款240W数据线..." style="flex:1;" onkeydown="if(event.key==='Enter') sendStaffOpsMessage()" />
+            <button id="staffOpsSendBtn" class="btn primary" onclick="sendStaffOpsMessage()">发送指令</button>
+          </div>
         </div>
       </div>
     </div>
@@ -532,6 +587,9 @@
         loadKbDocs(true);
       } else if (name === 'analytics') {
         loadAnalytics(true);
+      } else if (name === 'products') {
+        loadStaffProducts();
+        loadStagedStaffImages();
       } else {
         refreshAll(true);
       }
@@ -1567,6 +1625,194 @@
         await refreshAll(false);
         scheduleNextRefresh();
       }, 2000);
+    }
+
+    // ---- Tab 5: 商品上下架 & AI 运营助手 ----
+    async function loadStaffProducts() {
+      const box = document.getElementById('staffProductsList');
+      if (!box) return;
+      box.innerHTML = '<div class="hint">正在拉取店铺全状态商品...</div>';
+      try {
+        const res = await apiFetch('/api/staff/products?status=all');
+        const data = await res.json();
+        const items = data.products || [];
+        if (!items.length) {
+          box.innerHTML = '<div class="hint">当前店铺暂无商品。</div>';
+          return;
+        }
+        box.innerHTML = items.map(p => {
+          const isOnline = Number(p.status) === 5;
+          const badgeClass = isOnline ? 'AI_ACTIVE' : 'HUMAN_HANDOFF';
+          const editText = p.edit_status_text ? ` · ${escapeHtml(p.edit_status_text)}` : '';
+          return `
+            <div style="border:1px solid #334155;border-radius:8px;padding:10px;margin-bottom:8px;background:#0f172a;">
+              <div class="row" style="justify-content:space-between;align-items:flex-start;gap:8px;">
+                <div>
+                  <div style="font-weight:600;color:#f1f5f9;">${escapeHtml(p.name || p.product_id)}</div>
+                  <div class="hint">ID: <code>${escapeHtml(p.product_id)}</code> ｜ 售价: ¥${escapeHtml(p.price_yuan ?? p.price ?? 0)} ｜ 总库存: ${escapeHtml(p.total_stock ?? 0)}</div>
+                </div>
+                <span class="tag ${badgeClass}">${escapeHtml(p.sale_status || '未知')}${editText}</span>
+              </div>
+              <div class="row" style="margin-top:8px;gap:6px;">
+                ${isOnline
+                  ? `<button class="btn danger" onclick="toggleStaffProductShelf('${escapeHtml(p.product_id)}', 'delisting')">一键下架</button>`
+                  : `<button class="btn primary" onclick="toggleStaffProductShelf('${escapeHtml(p.product_id)}', 'listing')">一键上架</button>`}
+              </div>
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        box.innerHTML = `<div class="hint" style="color:#f87171;">加载失败：${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function toggleStaffProductShelf(productId, action) {
+      const label = action === 'listing' ? '上架' : '下架';
+      try {
+        const res = await apiFetch(`/api/staff/products/${encodeURIComponent(productId)}/${action}`, { method: 'POST' });
+        const data = await res.json();
+        appendStaffOpsBubble('ai', `✅ ${data.message || ('已完成' + label)}`);
+        await loadStaffProducts();
+      } catch (e) {
+        showError(`${label}失败: ${e.message}`);
+      }
+    }
+
+    async function loadAuthorizedCategories() {
+      const box = document.getElementById('staffCategoriesBox');
+      if (!box) return;
+      box.style.display = 'block';
+      box.innerHTML = '<div class="hint">正在查询本店已开通类目...</div>';
+      try {
+        const res = await apiFetch('/api/staff/products/categories');
+        const data = await res.json();
+        const cats = data.categories || [];
+        box.innerHTML = `<strong>本店已开通类目（共 ${cats.length} 个）：</strong><br>` +
+          cats.map(c => `<span style="display:inline-block;margin:3px 6px 3px 0;padding:2px 6px;border-radius:4px;background:#1e293b;">${escapeHtml(c.cat_id)} ${escapeHtml(c.name)}</span>`).join('');
+      } catch (e) {
+        box.innerHTML = `<span style="color:#f87171;">查询失败: ${escapeHtml(e.message)}</span>`;
+      }
+    }
+
+    async function loadStagedStaffImages() {
+      try {
+        const res = await apiFetch('/api/staff/products/staged-images?staff_id=web_admin');
+        const data = await res.json();
+        renderStagedStaffImages(data.images || []);
+      } catch {}
+    }
+
+    function renderStagedStaffImages(imgs) {
+      const cntEl = document.getElementById('stagedImgCount');
+      const listEl = document.getElementById('stagedImgList');
+      if (cntEl) cntEl.textContent = String((imgs || []).length);
+      if (!listEl) return;
+      if (!imgs || !imgs.length) {
+        listEl.innerHTML = '尚未上传暂存图（选择本地图片可批量传至微信图床，满 3 张即可发新品）';
+        return;
+      }
+      listEl.innerHTML = imgs.map((u, i) => `<div>#${i + 1} <code>${escapeHtml(u)}</code></div>`).join('');
+    }
+
+    async function uploadSelectedStaffImages() {
+      const input = document.getElementById('staffImgFileInput');
+      if (!input || !input.files || !input.files.length) return;
+      const files = Array.from(input.files);
+      for (const file of files) {
+        try {
+          const b64 = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = reject;
+            reader.readAsDataURL(file);
+          });
+          const res = await apiFetch('/api/staff/products/upload-image', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filename: file.name, data_base64: b64, staff_id: 'web_admin' }),
+          });
+          const data = await res.json();
+          renderStagedStaffImages(data.staged_images || []);
+        } catch (e) {
+          showError(`上传 ${file.name} 失败: ${e.message}`);
+        }
+      }
+      input.value = '';
+    }
+
+    async function clearStagedStaffImages() {
+      try {
+        await apiFetch('/api/staff/products/staged-images?staff_id=web_admin', { method: 'DELETE' });
+        renderStagedStaffImages([]);
+      } catch (e) {
+        showError('清空失败: ' + e.message);
+      }
+    }
+
+    function appendStaffOpsBubble(role, text, tools = []) {
+      const box = document.getElementById('staffOpsChatBox');
+      if (!box) return;
+      const div = document.createElement('div');
+      div.style.cssText = role === 'staff'
+        ? 'align-self:flex-end;max-width:85%;background:#1d4ed8;color:#fff;padding:8px 12px;border-radius:10px;white-space:pre-wrap;font-size:13px;'
+        : 'align-self:flex-start;max-width:92%;background:#1e293b;color:#e2e8f0;padding:8px 12px;border-radius:10px;white-space:pre-wrap;font-size:13px;';
+      let html = escapeHtml(text);
+      if (tools && tools.length) {
+        html += `<div style="margin-top:6px;font-size:11px;color:#94a3b8;">工具轨迹: ${escapeHtml(tools.join(' → '))}</div>`;
+      }
+      div.innerHTML = html;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function quickStaffOps(prompt) {
+      const inp = document.getElementById('staffOpsInput');
+      if (inp) inp.value = prompt;
+      sendStaffOpsMessage();
+    }
+
+    async function sendStaffOpsMessage() {
+      const inp = document.getElementById('staffOpsInput');
+      const btn = document.getElementById('staffOpsSendBtn');
+      if (!inp) return;
+      const text = inp.value.trim();
+      if (!text) return;
+      inp.value = '';
+      appendStaffOpsBubble('staff', text);
+      if (btn) { btn.disabled = true; btn.textContent = '执行中...'; }
+      try {
+        const res = await apiFetch('/api/staff/assistant/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, staff_id: 'web_admin' }),
+        });
+        const data = await res.json();
+        const tools = (data.tool_calls || []).map(t => t.tool).filter(Boolean);
+        appendStaffOpsBubble('ai', data.reply || '操作已完成', tools);
+        renderStagedStaffImages(data.staged_images || []);
+        if (tools.some(t => ['staff_list_product', 'staff_delist_product', 'staff_create_product'].includes(t))) {
+          loadStaffProducts();
+        }
+      } catch (e) {
+        appendStaffOpsBubble('ai', '⚠️ 执行失败：' + e.message);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '发送指令'; }
+      }
+    }
+
+    async function resetStaffOps() {
+      try {
+        await apiFetch('/api/staff/assistant/reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ staff_id: 'web_admin', clear_images: true }),
+        });
+        const box = document.getElementById('staffOpsChatBox');
+        if (box) box.innerHTML = '<div class="hint">已重置运营会话与暂存图片，可以开始上架新商品。</div>';
+        renderStagedStaffImages([]);
+      } catch (e) {
+        showError('重置失败: ' + e.message);
+      }
     }
 
     refreshAll(true).finally(scheduleNextRefresh);
