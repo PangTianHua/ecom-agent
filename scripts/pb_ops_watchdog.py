@@ -186,7 +186,13 @@ def backup_sqlite_daily(
     today = datetime.now().strftime("%Y-%m-%d")
     day_dir = backups_root / today
     if day_dir.exists() and any(day_dir.glob("*.db")):
-        return {"status": "already_backed_up", "dir": str(day_dir), "files": 0}
+        marker = day_dir / ".backup_source"
+        if marker.exists():
+            existing_source = marker.read_text(encoding="utf-8").strip() or "host"
+        else:
+            in_docker, _, _ = _is_docker_container_running(docker_container)
+            existing_source = f"docker:{docker_container}" if in_docker else "host"
+        return {"status": "already_backed_up", "source": existing_source, "dir": str(day_dir), "files": 0}
 
     tmp_dir = backups_root / f".tmp_{today}_{int(time.time())}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -214,6 +220,7 @@ def backup_sqlite_daily(
                 shutil.copy2(json_file, tmp_dir / json_file.name)
                 backed += 1
 
+        (tmp_dir / ".backup_source").write_text(source + "\n", encoding="utf-8")
         if day_dir.exists():
             shutil.rmtree(day_dir)
         tmp_dir.rename(day_dir)

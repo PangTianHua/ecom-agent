@@ -43,6 +43,11 @@ class TestV062DockerOps(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM t").fetchone()[0], 1)
             conn.close()
 
+            # 同日二次执行跳过备份时也应保留真实来源标签（不回退为 host）
+            res_again = backup_sqlite_daily(data_dir, backups_dir, docker_container="ecom-agent")
+            self.assertEqual(res_again["status"], "already_backed_up")
+            self.assertEqual(res_again["source"], "docker:ecom-agent")
+
     def test_docker_files_present_and_sane(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         dockerfile = (repo_root / "Dockerfile").read_text(encoding="utf-8")
