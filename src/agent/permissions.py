@@ -160,6 +160,7 @@ class PermissionPolicyEngine:
         "aftersale": (ToolDomain.AFTERSALE, ToolDomain.ORDERS, ToolDomain.POLICY, ToolDomain.HANDOFF),
         "policy": (ToolDomain.POLICY, ToolDomain.PRESALES, ToolDomain.HANDOFF),
         "handoff": (ToolDomain.HANDOFF,),
+        "merchant_ops": (ToolDomain.INVENTORY,),
     }
 
     @classmethod
@@ -200,7 +201,12 @@ class PermissionPolicyEngine:
         card: CardPayload | None = None,
         *,
         image_analysis: str = "",
+        actor_role: str = "buyer",
     ) -> IntentType:
+        # 商家 / 管理员专属运维模式：直接路由至 merchant_ops（买家绝对无法命中）
+        if actor_role in ("staff", "admin"):
+            return "merchant_ops"
+
         cleaned = text.strip()
         lower = cleaned.lower()
 

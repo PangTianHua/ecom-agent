@@ -6,7 +6,7 @@ from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
 
 
-IntentType = Literal["presales", "calc", "order", "aftersale", "policy", "chitchat", "handoff"]
+IntentType = Literal["presales", "calc", "order", "aftersale", "policy", "chitchat", "handoff", "merchant_ops"]
 ActorRole = Literal["buyer", "staff", "admin"]
 
 
@@ -38,6 +38,7 @@ class BuyerRuntimeContext:
     session_note: str = ""
     trace_id: str = ""
     incoming_card: CardPayload | None = None
+    staged_images: tuple[str, ...] = ()
 
 
 @dataclass

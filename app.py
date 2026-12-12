@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hmac
 import ipaddress
 import json
@@ -115,10 +116,19 @@ orchestrator = SessionOrchestrator(
     notifier=notifier,
     debounce_seconds=settings.debounce_seconds,
 )
-# 绑定飞书机器人远程审批、直接回复微信买家与恢复 AI 执行器
+# 绑定飞书机器人远程审批、直接回复微信买家、恢复 AI 与商家商品运营 AI 执行器
 feishu_bot._approval_executor = orchestrator.staff_decide_approval
 feishu_bot._reply_executor = orchestrator.staff_reply
 feishu_bot._state_executor = orchestrator.staff_set_state
+feishu_bot._staff_ops_executor = lambda sid, txt: orchestrator.handle_staff_ops_message(txt, staff_id=sid, channel="feishu")
+feishu_bot._staff_image_executor = lambda img_b, fname, sid: orchestrator.upload_staff_product_image(img_b, filename=fname, staff_id=sid)
+
+
+async def _feishu_staff_reset(sid: str, clear_imgs: bool) -> dict[str, Any]:
+    return orchestrator.reset_staff_ops(staff_id=sid, clear_images=clear_imgs)
+
+
+feishu_bot._staff_reset_executor = _feishu_staff_reset
 
 
 @asynccontextmanager
@@ -134,7 +144,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="微信小店智能客服 Agent (LangGraph v1.x)",
-    version="0.6.1",
+    version="0.7.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.enable_api_docs else None,
     redoc_url="/redoc" if settings.enable_api_docs else None,
@@ -469,7 +479,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "0.6.2",
+        "version": "0.7.0",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,
@@ -1146,3 +1156,111 @@ async def staff_delete_badcase(case_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"自定义用例 {case_id} 不存在")
     _save_custom_badcases(kept)
     return {"status": "ok", "deleted": True, "total_custom_badcases": len(kept)}
+
+
+# ---- 商家商品上下架、图片上传与 AI 运营助手 API（仅管理台授权访问）----
+
+
+class StaffImageUploadRequest(BaseModel):
+    filename: str = Field(default="product.png")
+    data_base64: str = Field(min_length=16)
+    staff_id: str = Field(default="web_admin")
+
+
+class StaffAssistantChatRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    staff_id: str = Field(default="web_admin")
+
+
+class StaffAssistantResetRequest(BaseModel):
+    staff_id: str = Field(default="web_admin")
+    clear_images: bool = Field(default=True)
+
+
+class StaffProductCreateRequest(BaseModel):
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.get("/api/staff/products", dependencies=[Depends(require_admin_access)])
+async def staff_list_all_products(status: str = Query(default="all")) -> dict[str, Any]:
+    raw = (status or "all").strip().lower()
+    st: int | None = None if raw in ("", "all") else int(raw)
+    items = await adapter.list_products(status=st, page_size=30)
+    return {"status": "ok", "mode": adapter.mode_name, "count": len(items), "products": items}
+
+
+@app.get("/api/staff/products/categories", dependencies=[Depends(require_admin_access)])
+async def staff_list_product_categories(keyword: str = Query(default="")) -> dict[str, Any]:
+    cats = await adapter.list_authorized_categories(keyword=keyword)
+    return {"status": "ok", "count": len(cats), "categories": cats}
+
+
+@app.get("/api/staff/products/categories/{cat_id}", dependencies=[Depends(require_admin_access)])
+async def staff_get_product_category_rule(cat_id: str) -> dict[str, Any]:
+    rule = await adapter.get_category_rule(cat_id)
+    defaults = await adapter.get_default_logistics_and_address()
+    return {"status": "ok", "rule": rule, "defaults": defaults}
+
+
+@app.post("/api/staff/products/{product_id}/listing", dependencies=[Depends(require_admin_access)])
+async def staff_list_product_api(product_id: str) -> dict[str, Any]:
+    res = await adapter.list_product(product_id)
+    storage.add_event("staff_product_listing", "web_admin", {"product_id": product_id, "ok": res.get("ok"), "res": res})
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "上架失败"))
+    return res
+
+
+@app.post("/api/staff/products/{product_id}/delisting", dependencies=[Depends(require_admin_access)])
+async def staff_delist_product_api(product_id: str) -> dict[str, Any]:
+    res = await adapter.delist_product(product_id)
+    storage.add_event("staff_product_delisting", "web_admin", {"product_id": product_id, "ok": res.get("ok"), "res": res})
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "下架失败"))
+    return res
+
+
+@app.post("/api/staff/products/upload-image", dependencies=[Depends(require_admin_access)])
+async def staff_upload_product_image_api(req: StaffImageUploadRequest) -> dict[str, Any]:
+    b64 = req.data_base64.strip()
+    if "," in b64 and b64.lower().startswith("data:"):
+        b64 = b64.split(",", 1)[1]
+    try:
+        raw_bytes = base64.b64decode(b64, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="无效的 Base64 图片数据")
+    res = await orchestrator.upload_staff_product_image(raw_bytes, filename=req.filename, staff_id=req.staff_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "图片上传微信图床失败"))
+    return res
+
+
+@app.get("/api/staff/products/staged-images", dependencies=[Depends(require_admin_access)])
+async def staff_get_staged_images_api(staff_id: str = Query(default="web_admin")) -> dict[str, Any]:
+    imgs = orchestrator.get_staff_staged_images(staff_id)
+    return {"status": "ok", "staff_id": staff_id, "count": len(imgs), "images": imgs}
+
+
+@app.delete("/api/staff/products/staged-images", dependencies=[Depends(require_admin_access)])
+async def staff_clear_staged_images_api(staff_id: str = Query(default="web_admin")) -> dict[str, Any]:
+    cleared = orchestrator.clear_staff_staged_images(staff_id)
+    return {"status": "ok", "cleared": cleared, "images": []}
+
+
+@app.post("/api/staff/products/create", dependencies=[Depends(require_admin_access)])
+async def staff_create_product_api(req: StaffProductCreateRequest) -> dict[str, Any]:
+    res = await adapter.create_product(req.payload)
+    storage.add_event("staff_product_created", "web_admin", {"ok": res.get("ok"), "product_id": res.get("product_id", ""), "title": req.payload.get("title", "")})
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "新建商品失败"))
+    return res
+
+
+@app.post("/api/staff/assistant/chat", dependencies=[Depends(require_admin_access)])
+async def staff_assistant_chat_api(req: StaffAssistantChatRequest) -> dict[str, Any]:
+    return await orchestrator.handle_staff_ops_message(req.text, staff_id=req.staff_id, channel="web_admin")
+
+
+@app.post("/api/staff/assistant/reset", dependencies=[Depends(require_admin_access)])
+async def staff_assistant_reset_api(req: StaffAssistantResetRequest) -> dict[str, Any]:
+    return orchestrator.reset_staff_ops(staff_id=req.staff_id, clear_images=req.clear_images)

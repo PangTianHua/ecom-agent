@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 import uuid
 from typing import Any
@@ -785,3 +786,136 @@ class SessionOrchestrator:
             await self.staff_reply(buyer_id, msg_text, auto_pause_ai=False)
 
         return updated
+
+    # ---- 商家商品运营助手（staff/admin 专属独立会话，支持飞书私聊与管理台双入口）----
+
+    def _staff_imgs_key(self, staff_id: str) -> str:
+        return f"staff_staged_imgs:{(staff_id or 'admin').strip()}"
+
+    def _staff_epoch_key(self, staff_id: str) -> str:
+        return f"staff_ops_epoch:{(staff_id or 'admin').strip()}"
+
+    def get_staff_staged_images(self, staff_id: str = "admin") -> list[str]:
+        raw = self.storage.get_setting(self._staff_imgs_key(staff_id), "[]")
+        try:
+            items = json.loads(raw)
+            if isinstance(items, list):
+                return [str(u).strip() for u in items if str(u).strip()]
+        except Exception:
+            pass
+        return []
+
+    def _save_staff_staged_images(self, urls: list[str], staff_id: str = "admin") -> list[str]:
+        dedup: list[str] = []
+        for u in urls:
+            su = str(u).strip()
+            if su and su not in dedup:
+                dedup.append(su)
+        dedup = dedup[:9]
+        self.storage.set_setting(self._staff_imgs_key(staff_id), json.dumps(dedup, ensure_ascii=False))
+        return dedup
+
+    def clear_staff_staged_images(self, staff_id: str = "admin") -> int:
+        old = self.get_staff_staged_images(staff_id)
+        self._save_staff_staged_images([], staff_id=staff_id)
+        return len(old)
+
+    def reset_staff_ops(self, staff_id: str = "admin", clear_images: bool = True) -> dict[str, Any]:
+        sid = (staff_id or "admin").strip()
+        cur_epoch = int(self.storage.get_setting(self._staff_epoch_key(sid), "1") or "1")
+        new_epoch = cur_epoch + 1
+        self.storage.set_setting(self._staff_epoch_key(sid), str(new_epoch))
+        cleared = self.clear_staff_staged_images(sid) if clear_images else 0
+        self.storage.add_event("staff_ops_reset", f"staff_ops:{sid}", {"epoch": new_epoch, "cleared_images": cleared})
+        return {"ok": True, "epoch": new_epoch, "cleared_images": cleared, "staged_images": self.get_staff_staged_images(sid)}
+
+    async def upload_staff_product_image(
+        self,
+        image_bytes: bytes,
+        filename: str = "product.png",
+        staff_id: str = "admin",
+    ) -> dict[str, Any]:
+        sid = (staff_id or "admin").strip()
+        res = await self.adapter.upload_product_image(image_bytes, filename=filename)
+        if not res.get("ok"):
+            return res
+        img_url = str(res.get("img_url") or "")
+        staged = self._save_staff_staged_images(self.get_staff_staged_images(sid) + [img_url], staff_id=sid)
+        self.storage.add_event(
+            "staff_image_uploaded",
+            f"staff_ops:{sid}",
+            {"img_url": img_url, "filename": filename, "total_staged": len(staged)},
+        )
+        res["staged_images"] = staged
+        res["staged_count"] = len(staged)
+        return res
+
+    async def handle_staff_ops_message(
+        self,
+        text: str,
+        *,
+        staff_id: str = "admin",
+        channel: str = "web_admin",
+    ) -> dict[str, Any]:
+        """商家管理员自然语言运营通道（支持商品查询、一步上下架、多轮补全追问新建发布商品）"""
+        sid = (staff_id or "admin").strip()
+        actor_key = f"staff_ops:{sid}"
+        async with self._get_lock(actor_key):
+            epoch = int(self.storage.get_setting(self._staff_epoch_key(sid), "1") or "1")
+            thread_id = f"{actor_key}:e{epoch}"
+            staged = self.get_staff_staged_images(sid)
+            ctx = BuyerRuntimeContext(
+                buyer_id=actor_key,
+                channel=channel,
+                actor_role="staff",
+                session_remark="管理员运营助手",
+                trace_id=uuid.uuid4().hex[:12],
+                staged_images=tuple(staged),
+            )
+            t0 = time.perf_counter()
+            result = await self.agent.invoke_turn(
+                thread_id=thread_id,
+                user_text=text.strip(),
+                ctx=ctx,
+            )
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+            usage = result.usage or {}
+            if usage.get("total_tokens", 0) > 0:
+                self.storage.record_daily_usage(
+                    prompt_tokens=int(usage.get("prompt_tokens", 0)),
+                    completion_tokens=int(usage.get("completion_tokens", 0)),
+                    total_tokens=int(usage.get("total_tokens", 0)),
+                )
+
+            # 若本轮成功新建商品，自动清空已用暂存图片池，避免下个新品串图
+            created_ok = any(
+                tc.get("tool") == "staff_create_product"
+                and tc.get("status") == "ok"
+                and ('"ok": true' in str(tc.get("result_preview") or "").lower() or "'ok': true" in str(tc.get("result_preview") or "").lower())
+                for tc in (result.tool_calls or [])
+            )
+            if created_ok and staged:
+                self.clear_staff_staged_images(sid)
+
+            self.storage.add_event(
+                "staff_ops_turn",
+                actor_key,
+                {
+                    "channel": channel,
+                    "text_preview": text.strip()[:120],
+                    "tools": [t.get("tool", "") for t in (result.tool_calls or [])],
+                    "latency_ms": latency_ms,
+                    "model": result.model,
+                },
+            )
+            return {
+                "reply": result.reply,
+                "tool_calls": result.tool_calls,
+                "graph_trace": result.graph_trace,
+                "latency_ms": latency_ms,
+                "model": result.model,
+                "usage": usage,
+                "staged_images": self.get_staff_staged_images(sid),
+                "created_cleared_stage": created_ok,
+            }
