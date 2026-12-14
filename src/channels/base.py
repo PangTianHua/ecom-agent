@@ -153,3 +153,20 @@ class ChannelAdapter(ABC):
         self, order_id: str, merchant_notes: str, *, tag_color: int | None = None
     ) -> dict[str, Any]:
         return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持更新商家备注"}
+
+    # ---- v1.0.0 电商罗盘 BI 与资金结算 ----
+
+    async def get_compass_shop_overall(self, ds: str = "") -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持罗盘店铺概览"}
+
+    async def get_compass_product_list(self, ds: str = "", *, limit: int = 15, offset: int = 0) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持罗盘商品列表", "products": []}
+
+    async def get_compass_product_data(self, product_id: str, ds: str = "") -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持罗盘单品数据"}
+
+    async def get_funds_balance(self) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持查询账户余额"}
+
+    async def get_funds_flow_list(self, *, days: int = 7, page_size: int = 15) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持查询资金流水", "flows": []}

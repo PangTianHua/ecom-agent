@@ -1573,6 +1573,180 @@ class WeChatShopAdapter(ChannelAdapter):
             return {"ok": False, "errcode": ec, "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or ""))}
         return {"ok": True, "errcode": 0, "order_id": oid, "merchant_notes": notes, "message": f"订单 {oid} 商家备注已更新"}
 
+    # ---- v1.0.0 电商罗盘 BI（T+1）与资金结算 ----
+
+    @staticmethod
+    def _default_compass_ds() -> str:
+        # 微信罗盘仅支持 T+1 历史数据（按北京时间昨天 YYYYMMDD）
+        return time.strftime("%Y%m%d", time.localtime(time.time() - 86400))
+
+    @staticmethod
+    def _fen_str_to_yuan(val: Any) -> float:
+        try:
+            return round(float(val or 0) / 100.0, 2)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @staticmethod
+    def _to_int(val: Any) -> int:
+        try:
+            return int(float(val or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    async def get_compass_shop_overall(self, ds: str = "") -> dict[str, Any]:
+        target_ds = (ds or "").strip() or self._default_compass_ds()
+        raw = await self._post_api_raw("/channels/ec/compass/shop/overall/get", {"ds": target_ds})
+        ec = int(raw.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "ds": target_ds, "errmsg": self._explain_product_error(ec, str(raw.get("errmsg") or ""))}
+        d = raw.get("data") or {}
+        pay_gmv = self._fen_str_to_yuan(d.get("pay_gmv"))
+        pay_refund_gmv = self._fen_str_to_yuan(d.get("pay_refund_gmv"))
+        pay_uv = self._to_int(d.get("pay_uv"))
+        click_uv = self._to_int(d.get("product_click_uv"))
+        conv_pct = round(pay_uv / click_uv * 100.0, 2) if click_uv > 0 else 0.0
+        refund_pct = round(pay_refund_gmv / pay_gmv * 100.0, 2) if pay_gmv > 0 else 0.0
+        return {
+            "ok": True,
+            "errcode": 0,
+            "ds": target_ds,
+            "pay_gmv_yuan": pay_gmv,
+            "pay_uv": pay_uv,
+            "pay_order_cnt": self._to_int(d.get("pay_order_cnt")),
+            "pay_refund_gmv_yuan": pay_refund_gmv,
+            "live_pay_gmv_yuan": self._fen_str_to_yuan(d.get("live_pay_gmv")),
+            "feed_pay_gmv_yuan": self._fen_str_to_yuan(d.get("feed_pay_gmv")),
+            "product_click_uv": click_uv,
+            "conversion_rate_pct": conv_pct,
+            "refund_rate_pct": refund_pct,
+        }
+
+    async def get_compass_product_list(self, ds: str = "", *, limit: int = 15, offset: int = 0) -> dict[str, Any]:
+        target_ds = (ds or "").strip() or self._default_compass_ds()
+        raw = await self._post_api_raw(
+            "/channels/ec/compass/shop/product/list/get",
+            {"ds": target_ds, "limit": max(1, min(int(limit or 15), 50)), "offset": max(0, int(offset or 0))},
+        )
+        ec = int(raw.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "ds": target_ds, "errmsg": self._explain_product_error(ec, str(raw.get("errmsg") or "")), "products": []}
+        products: list[dict[str, Any]] = []
+        for item in raw.get("product_list") or []:
+            pdata = item.get("data") or {}
+            click_uv = self._to_int(pdata.get("product_click_uv"))
+            pay_uv = self._to_int(pdata.get("pay_uv"))
+            pay_gmv = self._fen_str_to_yuan(pdata.get("pay_gmv"))
+            refund_gmv = self._fen_str_to_yuan(pdata.get("pay_refund_gmv") or pdata.get("refund_gmv"))
+            raw_ratio = pdata.get("pay_refund_ratio")
+            refund_ratio_pct = round(float(raw_ratio) * 100.0, 2) if isinstance(raw_ratio, (int, float)) else (
+                round(refund_gmv / pay_gmv * 100.0, 2) if pay_gmv > 0 else 0.0
+            )
+            products.append(
+                {
+                    "product_id": str(item.get("product_id") or ""),
+                    "title": str(item.get("title") or ""),
+                    "price_yuan": self._fen_str_to_yuan(item.get("price")),
+                    "pay_gmv_yuan": pay_gmv,
+                    "pay_uv": pay_uv,
+                    "pay_cnt": self._to_int(pdata.get("pay_cnt")),
+                    "product_click_uv": click_uv,
+                    "conversion_rate_pct": round(pay_uv / click_uv * 100.0, 2) if click_uv > 0 else 0.0,
+                    "pay_refund_gmv_yuan": refund_gmv,
+                    "pay_refund_ratio_pct": refund_ratio_pct,
+                }
+            )
+        return {"ok": True, "errcode": 0, "ds": target_ds, "total_count": int(raw.get("total_count", len(products)) or 0), "products": products}
+
+    async def get_compass_product_data(self, product_id: str, ds: str = "") -> dict[str, Any]:
+        target_ds = (ds or "").strip() or self._default_compass_ds()
+        pid_str = str(product_id or "").strip()
+        pid_val: Any = int(pid_str) if pid_str.isdigit() else pid_str
+        raw = await self._post_api_raw(
+            "/channels/ec/compass/shop/product/data/get",
+            {"ds": target_ds, "product_id": pid_val},
+        )
+        ec = int(raw.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "ds": target_ds, "errmsg": self._explain_product_error(ec, str(raw.get("errmsg") or ""))}
+        info = raw.get("product_info") or {}
+        pdata = info.get("data") or {}
+        click_uv = self._to_int(pdata.get("product_click_uv"))
+        pay_uv = self._to_int(pdata.get("pay_uv"))
+        pay_gmv = self._fen_str_to_yuan(pdata.get("pay_gmv"))
+        refund_gmv = self._fen_str_to_yuan(pdata.get("pay_refund_gmv") or pdata.get("refund_gmv"))
+        raw_ratio = pdata.get("pay_refund_ratio")
+        refund_ratio_pct = round(float(raw_ratio) * 100.0, 2) if isinstance(raw_ratio, (int, float)) else (
+            round(refund_gmv / pay_gmv * 100.0, 2) if pay_gmv > 0 else 0.0
+        )
+        return {
+            "ok": True,
+            "errcode": 0,
+            "ds": target_ds,
+            "product_id": str(info.get("product_id") or pid_str),
+            "title": str(info.get("title") or ""),
+            "price_yuan": self._fen_str_to_yuan(info.get("price")),
+            "pay_gmv_yuan": pay_gmv,
+            "pay_uv": pay_uv,
+            "pay_cnt": self._to_int(pdata.get("pay_cnt")),
+            "product_click_uv": click_uv,
+            "conversion_rate_pct": round(pay_uv / click_uv * 100.0, 2) if click_uv > 0 else 0.0,
+            "pay_refund_gmv_yuan": refund_gmv,
+            "pay_refund_ratio_pct": refund_ratio_pct,
+            "seller_actual_settle_yuan": self._fen_str_to_yuan(pdata.get("seller_actual_settle_amount")),
+            "seller_predict_settle_yuan": self._fen_str_to_yuan(pdata.get("seller_predict_settle_amount")),
+        }
+
+    async def get_funds_balance(self) -> dict[str, Any]:
+        raw = await self._post_api_raw("/channels/ec/funds/getbalance", {})
+        ec = int(raw.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "errmsg": self._explain_product_error(ec, str(raw.get("errmsg") or ""))}
+        return {
+            "ok": True,
+            "errcode": 0,
+            "available_yuan": round(int(raw.get("available_amount", 0) or 0) / 100.0, 2),
+            "pending_yuan": round(int(raw.get("pending_amount", 0) or 0) / 100.0, 2),
+            "sub_mchid": str(raw.get("sub_mchid") or ""),
+        }
+
+    async def get_funds_flow_list(self, *, days: int = 7, page_size: int = 15) -> dict[str, Any]:
+        now_ts = int(time.time())
+        lookback = max(1, min(int(days or 7), 90))
+        raw = await self._post_api_raw(
+            "/channels/ec/funds/getfundsflowlist",
+            {
+                "page": 1,
+                "page_size": max(1, min(int(page_size or 15), 20)),
+                "start_time": now_ts - lookback * 86400,
+                "end_time": now_ts,
+            },
+        )
+        ec = int(raw.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "errmsg": self._explain_product_error(ec, str(raw.get("errmsg") or "")), "flows": []}
+        flow_ids = [str(fid) for fid in (raw.get("flow_ids") or [])[:10]]
+
+        async def _fetch_flow(fid: str) -> dict[str, Any]:
+            try:
+                det = await self._post_api_raw("/channels/ec/funds/getfundsflowdetail", {"flow_id": fid})
+                info = det.get("funds_flow") or det.get("flow") or {}
+                if not info:
+                    return {"flow_id": fid}
+                return {
+                    "flow_id": fid,
+                    "flow_type": info.get("flow_type"),
+                    "amount_yuan": round(int(info.get("amount", 0) or 0) / 100.0, 2),
+                    "balance_yuan": round(int(info.get("balance", 0) or 0) / 100.0, 2),
+                    "bookkeeping_time": info.get("bookkeeping_time", 0),
+                    "remark": str(info.get("remark") or ""),
+                }
+            except Exception:
+                return {"flow_id": fid}
+
+        flows = await asyncio.gather(*(_fetch_flow(fid) for fid in flow_ids)) if flow_ids else []
+        return {"ok": True, "errcode": 0, "count": len(flows), "has_more": bool(raw.get("has_more", False)), "flows": list(flows)}
+
     async def get_product_stock(self, product_id: str) -> dict[str, Any]:
         pid_str = str(product_id)
         now = time.time()

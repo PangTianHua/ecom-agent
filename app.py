@@ -14,6 +14,8 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from src.agent import ALLOWED_MEMORY_SLOTS, CardPayload, LangGraphEcomAgent
+from src.agent.bi_brain import build_daily_ops_brief, diagnose_store_health
+from src.agent.bi_sql import BiSqlSandboxError, ReadOnlyBiSqlSandbox
 from src.agent.compliance import ProductComplianceChecker
 from src.agent.margin_guard import MarginGuardrail
 from src.agent.product_kb_sync import remove_product_from_rag, sync_product_to_rag
@@ -113,6 +115,12 @@ ops_scheduler = OpsScheduler(
     adapter=adapter,
     notifier=notifier,
     settings=settings,
+    brief_builder=lambda: build_daily_ops_brief(
+        storage,
+        adapter,
+        low_stock_threshold=settings.low_stock_threshold,
+        unshipped_alert_hours=settings.unshipped_alert_hours,
+    ),
 )
 agent = LangGraphEcomAgent(
     adapter,
@@ -159,7 +167,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="微信小店智能客服 Agent (LangGraph v1.x)",
-    version="0.9.0",
+    version="1.0.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.enable_api_docs else None,
     redoc_url="/redoc" if settings.enable_api_docs else None,
@@ -494,7 +502,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "0.9.0",
+        "version": "1.0.0",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,
@@ -1627,3 +1635,74 @@ async def staff_update_order_note_api(order_id: str, req: StaffOrderNoteRequest)
 async def staff_run_ops_patrol_api(req: StaffOpsPatrolRequest | None = Body(default=None)) -> dict[str, Any]:
     notify = bool(req.notify) if req else False
     return await ops_scheduler.run_ops_patrol(notify=notify)
+
+
+# ---- v1.0.0 BI 经营大脑、罗盘数据、资金与只读 SQL API ----
+
+
+class StaffBiSqlRequest(BaseModel):
+    sql: str = Field(..., min_length=6, max_length=1000)
+
+
+@app.get("/api/staff/bi/brief", dependencies=[Depends(require_admin_access)])
+async def staff_bi_brief_api(
+    ds: str = Query(default=""),
+    days: int = Query(default=7, ge=1, le=30),
+    push_feishu: bool = Query(default=False),
+) -> dict[str, Any]:
+    res = await build_daily_ops_brief(
+        storage,
+        adapter,
+        ds=ds,
+        days=days,
+        low_stock_threshold=settings.low_stock_threshold,
+        unshipped_alert_hours=settings.unshipped_alert_hours,
+    )
+    if push_feishu and res.get("brief_markdown"):
+        await notifier.notify_ops_event(
+            kind="ops_info",
+            title=f"微信小店经营简报 · {res.get('ds') or '最新'}",
+            body=res["brief_markdown"],
+            extra={"ds": res.get("ds", "")},
+        )
+        res["pushed_feishu"] = True
+    return res
+
+
+@app.get("/api/staff/bi/compass", dependencies=[Depends(require_admin_access)])
+async def staff_bi_compass_api(
+    ds: str = Query(default=""),
+    product_id: str = Query(default=""),
+    limit: int = Query(default=15, ge=1, le=50),
+) -> dict[str, Any]:
+    if product_id.strip():
+        return await adapter.get_compass_product_data(product_id.strip(), ds=ds)
+    overall = await adapter.get_compass_shop_overall(ds=ds)
+    plist = await adapter.get_compass_product_list(ds=ds, limit=limit)
+    return {"ok": True, "overall": overall, "product_list": plist}
+
+
+@app.get("/api/staff/bi/funds", dependencies=[Depends(require_admin_access)])
+async def staff_bi_funds_api(days: int = Query(default=7, ge=1, le=90)) -> dict[str, Any]:
+    bal = await adapter.get_funds_balance()
+    flows = await adapter.get_funds_flow_list(days=days, page_size=15)
+    return {"ok": True, "balance": bal, "flows": flows}
+
+
+@app.get("/api/staff/bi/diagnosis", dependencies=[Depends(require_admin_access)])
+async def staff_bi_diagnosis_api(ds: str = Query(default="")) -> dict[str, Any]:
+    return await diagnose_store_health(
+        storage,
+        adapter,
+        ds=ds,
+        min_margin_pct=settings.default_min_margin_pct,
+        low_stock_threshold=settings.low_stock_threshold,
+    )
+
+
+@app.post("/api/staff/bi/sql", dependencies=[Depends(require_admin_access)])
+async def staff_bi_sql_api(req: StaffBiSqlRequest) -> dict[str, Any]:
+    try:
+        return ReadOnlyBiSqlSandbox.execute(storage.db_path, req.sql)
+    except BiSqlSandboxError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

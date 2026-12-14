@@ -338,6 +338,19 @@
           <div id="badcaseList" style="max-height:240px;overflow-y:auto;"><div class="hint">暂无沉淀用例</div></div>
         </div>
       </div>
+
+      <div class="card" style="margin-top:14px;">
+        <h2>
+          <span>🧠 BI 经营大脑 &amp; 主动巡检 (v1.0.0)</span>
+          <span class="row" style="gap:6px;flex-wrap:wrap;">
+            <button class="btn primary" onclick="loadBiBrief()">生成今日经营简报</button>
+            <button class="btn" onclick="loadBiDiagnosis()">商品健康诊断</button>
+            <button class="btn" onclick="runBiPatrol()">履约/低库存巡检</button>
+          </span>
+        </h2>
+        <div class="hint">融合微信罗盘 T+1 流量成交、资金余额、超时待发货与低库存巡检（仅只读诊断，绝不自动改店）。</div>
+        <pre id="biBrainOutput" style="margin-top:8px;padding:10px;border-radius:8px;background:#0b1120;border:1px solid #1e293b;color:#e2e8f0;font-size:12px;white-space:pre-wrap;max-height:240px;overflow-y:auto;">点击上方按钮查看实时经营简报或诊断报告...</pre>
+      </div>
     </div>
 
     <!-- Tab 5: 商品上下架 & AI 商品运营助手 -->
@@ -1862,6 +1875,50 @@
         renderStagedStaffImages([]);
       } catch (e) {
         showError('重置失败: ' + e.message);
+      }
+    }
+
+    async function loadBiBrief() {
+      const box = document.getElementById('biBrainOutput');
+      if (box) box.textContent = '正在生成今日经营简报...';
+      try {
+        const res = await apiFetch('/api/staff/bi/brief');
+        const data = await res.json();
+        if (box) box.textContent = data.brief_markdown || JSON.stringify(data, null, 2);
+      } catch (e) {
+        if (box) box.textContent = '生成失败: ' + e.message;
+      }
+    }
+
+    async function loadBiDiagnosis() {
+      const box = document.getElementById('biBrainOutput');
+      if (box) box.textContent = '正在执行店铺健康诊断...';
+      try {
+        const res = await apiFetch('/api/staff/bi/diagnosis');
+        const data = await res.json();
+        const lines = [data.summary || '诊断完成'];
+        for (const f of (data.findings || [])) {
+          lines.push(`[${f.severity}] ${f.title} (${f.product_id}): ${f.metric} -> ${f.proposal}`);
+        }
+        if (box) box.textContent = lines.join('\n');
+      } catch (e) {
+        if (box) box.textContent = '诊断失败: ' + e.message;
+      }
+    }
+
+    async function runBiPatrol() {
+      const box = document.getElementById('biBrainOutput');
+      if (box) box.textContent = '正在巡检超时未发货订单与低库存...';
+      try {
+        const res = await apiFetch('/api/staff/ops/patrol', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ notify: false }),
+        });
+        const data = await res.json();
+        if (box) box.textContent = JSON.stringify(data, null, 2);
+      } catch (e) {
+        if (box) box.textContent = '巡检失败: ' + e.message;
       }
     }
 

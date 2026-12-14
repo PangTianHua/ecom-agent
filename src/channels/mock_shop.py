@@ -754,3 +754,76 @@ class MockShopAdapter(ChannelAdapter):
             return {"ok": False, "errcode": 404, "errmsg": f"订单 {oid} 不存在"}
         order["merchant_notes"] = str(merchant_notes or "").strip()
         return {"ok": True, "errcode": 0, "order_id": oid, "merchant_notes": order["merchant_notes"], "message": f"订单 {oid} 商家备注已更新（Mock）"}
+
+    # ---- v1.0.0 电商罗盘 BI 与资金结算（Mock 实现） ----
+
+    async def get_compass_shop_overall(self, ds: str = "") -> dict[str, Any]:
+        target_ds = (ds or "").strip() or time.strftime("%Y%m%d", time.localtime(time.time() - 86400))
+        return {
+            "ok": True,
+            "errcode": 0,
+            "ds": target_ds,
+            "pay_gmv_yuan": 2480.0,
+            "pay_uv": 18,
+            "pay_order_cnt": 21,
+            "pay_refund_gmv_yuan": 159.0,
+            "live_pay_gmv_yuan": 680.0,
+            "feed_pay_gmv_yuan": 320.0,
+            "product_click_uv": 450,
+            "conversion_rate_pct": 4.0,
+            "refund_rate_pct": 6.41,
+        }
+
+    async def get_compass_product_list(self, ds: str = "", *, limit: int = 15, offset: int = 0) -> dict[str, Any]:
+        target_ds = (ds or "").strip() or time.strftime("%Y%m%d", time.localtime(time.time() - 86400))
+        items = [
+            {
+                "product_id": "P001",
+                "title": "重磅 280g 纯棉短袖 T 恤",
+                "price_yuan": 89.0,
+                "pay_gmv_yuan": 1335.0,
+                "pay_uv": 12,
+                "pay_cnt": 15,
+                "product_click_uv": 300,
+                "conversion_rate_pct": 4.0,
+                "pay_refund_gmv_yuan": 0.0,
+                "pay_refund_ratio_pct": 0.0,
+            },
+            {
+                "product_id": "P002",
+                "title": "UPF50+ 冰丝防晒外套",
+                "price_yuan": 159.0,
+                "pay_gmv_yuan": 1145.0,
+                "pay_uv": 6,
+                "pay_cnt": 6,
+                "product_click_uv": 150,
+                "conversion_rate_pct": 4.0,
+                "pay_refund_gmv_yuan": 159.0,
+                "pay_refund_ratio_pct": 13.89,
+            },
+        ]
+        return {"ok": True, "errcode": 0, "ds": target_ds, "total_count": len(items), "products": items[offset : offset + limit]}
+
+    async def get_compass_product_data(self, product_id: str, ds: str = "") -> dict[str, Any]:
+        target_ds = (ds or "").strip() or time.strftime("%Y%m%d", time.localtime(time.time() - 86400))
+        lst = await self.get_compass_product_list(ds=target_ds, limit=20)
+        for p in lst.get("products") or []:
+            if p["product_id"] == str(product_id):
+                return {
+                    "ok": True,
+                    "errcode": 0,
+                    "ds": target_ds,
+                    **p,
+                    "seller_actual_settle_yuan": round(p["pay_gmv_yuan"] * 0.95, 2),
+                    "seller_predict_settle_yuan": p["pay_gmv_yuan"],
+                }
+        return {"ok": False, "errcode": 10020052, "ds": target_ds, "errmsg": f"未找到商品 {product_id} 的罗盘数据"}
+
+    async def get_funds_balance(self) -> dict[str, Any]:
+        return {"ok": True, "errcode": 0, "available_yuan": 1842.5, "pending_yuan": 318.0, "sub_mchid": "mock_mch_001"}
+
+    async def get_funds_flow_list(self, *, days: int = 7, page_size: int = 15) -> dict[str, Any]:
+        flows = [
+            {"flow_id": "FLOW_001", "flow_type": 1, "amount_yuan": 159.0, "balance_yuan": 1842.5, "bookkeeping_time": int(time.time()) - 3600, "remark": "订单结算入账"}
+        ]
+        return {"ok": True, "errcode": 0, "count": len(flows), "has_more": False, "flows": flows[:page_size]}

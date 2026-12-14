@@ -4,6 +4,7 @@ from typing import Any
 
 from src.agent.margin_guard import MarginGuardrail
 from src.agent.tools.aftersale import register_aftersale_tools
+from src.agent.tools.bi_ops import register_bi_ops_tools
 from src.agent.tools.handoff import register_handoff_tools
 from src.agent.tools.inventory import register_inventory_tools
 from src.agent.tools.merchant_ops import register_merchant_ops_tools
@@ -39,6 +40,7 @@ def build_default_tool_registry(
         margin_guard=margin_guard,
         ops_scheduler=ops_scheduler,
     )
+    register_bi_ops_tools(registry, adapter, storage=storage)
     register_policy_tools(registry, rag)
     register_handoff_tools(registry)
     return registry
