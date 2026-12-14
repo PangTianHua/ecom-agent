@@ -172,7 +172,16 @@ class MockShopAdapter(ChannelAdapter):
         item = self._products.get(str(product_id))
         if not item:
             return {}
-        return dict(item)
+        out = dict(item)
+        out.setdefault("ok", True)
+        out.setdefault("edit_status", int(out.get("edit_status", 4 if int(out.get("status", 5)) == 5 else 3)))
+        out.setdefault("edit_status_text", {1: "草稿", 2: "审核中", 3: "审核失败", 4: "审核通过"}.get(int(out["edit_status"]), "未知"))
+        out.setdefault("brand_id", "2100000000")
+        out.setdefault("head_imgs", list(out.get("head_imgs") or []))
+        out.setdefault("short_title", str(out.get("short_title") or ""))
+        out.setdefault("info_score", out.get("info_score") or {"score_level": 4, "sub_score_list": []})
+        out.setdefault("cats", out.get("cats") or [{"cat_id": str(out.get("cat_id") or "mock_cat")}])
+        return out
 
     async def list_product(self, product_id: str) -> dict[str, Any]:
         pid = str(product_id)
@@ -827,3 +836,13 @@ class MockShopAdapter(ChannelAdapter):
             {"flow_id": "FLOW_001", "flow_type": 1, "amount_yuan": 159.0, "balance_yuan": 1842.5, "bookkeeping_time": int(time.time()) - 3600, "remark": "订单结算入账"}
         ]
         return {"ok": True, "errcode": 0, "count": len(flows), "has_more": False, "flows": flows[:page_size]}
+
+    async def get_product_restricted_info(self, product_ids: list[str]) -> dict[str, Any]:
+        items = [{"product_id": str(pid), "restricted_scenes": []} for pid in (product_ids or []) if str(pid).strip()]
+        return {"ok": True, "errcode": 0, "items": items}
+
+    async def check_product_category_match(self, title: str, head_imgs: list[str], cat_id: str) -> dict[str, Any]:
+        return {"ok": True, "errcode": 0, "wrong_cat": False, "cat_list": []}
+
+    async def category_precheck(self, cat_id: str = "") -> dict[str, Any]:
+        return {"ok": True, "errcode": 0, "all_pass": True, "fail_reasons": []}

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from src.agent.margin_guard import MarginGuardrail
+from src.agent.permissions import PermissionLevel, ToolDomain
 from src.agent.tools.aftersale import register_aftersale_tools
 from src.agent.tools.bi_ops import register_bi_ops_tools
 from src.agent.tools.handoff import register_handoff_tools
@@ -14,7 +15,9 @@ from src.agent.tools.presales import register_presales_tools
 from src.agent.tools.registry import ToolRegistry, ToolSpec
 from src.channels.base import ChannelAdapter
 from src.rag import LocalKnowledgeRAG
-from src.storage import Storage
+
+if TYPE_CHECKING:
+    from src.storage import Storage
 
 
 def build_default_tool_registry(
@@ -32,7 +35,7 @@ def build_default_tool_registry(
     register_presales_tools(registry, adapter)
     register_order_tools(registry, adapter)
     register_aftersale_tools(registry, adapter, auto_refund_limit=auto_refund_limit)
-    register_inventory_tools(registry, adapter, rag=rag, margin_guard=margin_guard)
+    register_inventory_tools(registry, adapter, rag=rag, margin_guard=margin_guard, storage=storage)
     register_merchant_ops_tools(
         registry,
         adapter,

@@ -68,6 +68,22 @@ class OpsScheduler:
             if low_skus:
                 low_stock_items.append({"product_id": pid, "name": name, "low_skus": low_skus})
 
+        draft_products = await self.adapter.list_products(status=0, page_size=30)
+        audit_failed_products: list[dict[str, Any]] = []
+        for dp in draft_products:
+            if int(dp.get("edit_status", 0) or 0) == 3:
+                pid = str(dp.get("product_id") or "")
+                name = str(dp.get("name") or pid)
+                recs = self.storage.list_product_audit_records(pid, limit=1) if pid else []
+                latest_reason = str(recs[0].get("reason") or "") if recs else ""
+                audit_failed_products.append(
+                    {
+                        "product_id": pid,
+                        "name": name,
+                        "latest_reason": latest_reason or "未收到回调原因，可调用审核诊断工具排查",
+                    }
+                )
+
         result = {
             "ok": True,
             "pending_orders_count": len(pending_orders),
@@ -76,6 +92,8 @@ class OpsScheduler:
             "low_stock_threshold": low_thresh,
             "low_stock_count": len(low_stock_items),
             "low_stock_items": low_stock_items[:10],
+            "audit_failed_count": len(audit_failed_products),
+            "audit_failed_products": audit_failed_products[:10],
             "alert_sent": False,
         }
         self.storage.add_event(
@@ -85,10 +103,11 @@ class OpsScheduler:
                 "pending_orders": len(pending_orders),
                 "overdue_orders": len(overdue_orders),
                 "low_stock_count": len(low_stock_items),
+                "audit_failed_count": len(audit_failed_products),
             },
         )
 
-        if notify and (overdue_orders or low_stock_items):
+        if notify and (overdue_orders or low_stock_items or audit_failed_products):
             last_ts = float(self.storage.get_setting("last_ops_patrol_alert_ts", "0") or "0")
             if now - last_ts >= self.ALERT_COOLDOWN_SECONDS:
                 lines = []
@@ -100,11 +119,20 @@ class OpsScheduler:
                     lines.append(f"• **低库存预警（≤{low_thresh} 件）**：共 **{len(low_stock_items)}** 款商品")
                     for item in low_stock_items[:3]:
                         lines.append(f"  - {item['name']}（`{item['product_id']}`）：{item['low_skus']}")
+                if audit_failed_products:
+                    lines.append(f"• **审核失败待整改商品（edit_status=3）**：共 **{len(audit_failed_products)}** 款")
+                    for item in audit_failed_products[:3]:
+                        lines.append(f"  - {item['name']}（`{item['product_id']}`）：{item['latest_reason'][:80]}")
+                    lines.append("  💡 可直接回复：`诊断并修复审核失败商品 <product_id>`")
                 await self.notifier.notify_ops_event(
                     kind="ops_alert",
-                    title="店铺履约与库存巡检预警",
+                    title="店铺履约、库存与商品审核巡检预警",
                     body="\n".join(lines),
-                    extra={"overdue": len(overdue_orders), "low_stock": len(low_stock_items)},
+                    extra={
+                        "overdue": len(overdue_orders),
+                        "low_stock": len(low_stock_items),
+                        "audit_failed": len(audit_failed_products),
+                    },
                 )
                 self.storage.set_setting("last_ops_patrol_alert_ts", str(int(now)))
                 result["alert_sent"] = True

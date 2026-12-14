@@ -122,6 +122,33 @@ class ProductComplianceChecker:
         ),
     )
 
+    UNBRANDED_TRADEMARK_KEYWORDS: tuple[str, ...] = (
+        "magsafe",
+        "apple watch",
+        "airpods",
+        "iphone",
+        "ipad",
+        "macbook",
+        "苹果",
+        "qi2",
+        "华为",
+        "小米",
+        "索尼",
+        "戴森",
+        "nike",
+        "耐克",
+        "adidas",
+        "阿迪达斯",
+    )
+
+    CCC_CHARGER_BUNDLE_KEYWORDS: tuple[str, ...] = (
+        "充电头",
+        "氮化镓头",
+        "氮化镓充电头",
+        "电源适配器",
+        "快充头",
+    )
+
     @staticmethod
     def _normalize(text: str) -> str:
         return unicodedata.normalize("NFKC", text or "").lower()
@@ -168,6 +195,36 @@ class ProductComplianceChecker:
         return issues
 
     @classmethod
+    def _scan_custom_keywords(
+        cls,
+        field_name: str,
+        text: str,
+        *,
+        keywords: tuple[str, ...],
+        rule_name: str,
+        suggestion: str,
+        severity: Literal["BLOCK", "WARN"] = "WARN",
+    ) -> list[ComplianceIssue]:
+        if not text:
+            return []
+        norm = cls._normalize(text)
+        issues: list[ComplianceIssue] = []
+        seen: set[str] = set()
+        for kw in keywords:
+            if kw in norm and kw not in seen:
+                seen.add(kw)
+                issues.append(
+                    ComplianceIssue(
+                        severity=severity,
+                        field=field_name,
+                        rule=rule_name,
+                        matched=kw,
+                        suggestion=suggestion,
+                    )
+                )
+        return issues
+
+    @classmethod
     def check_product(
         cls,
         *,
@@ -178,6 +235,8 @@ class ProductComplianceChecker:
         attrs: dict[str, Any] | list[dict[str, Any]] | None = None,
         skus: list[dict[str, Any]] | None = None,
         require_title: bool = False,
+        brand_id: str = "",
+        cat_id: str = "",
     ) -> ComplianceReport:
         issues: list[ComplianceIssue] = []
 
@@ -290,21 +349,87 @@ class ProductComplianceChecker:
                     issues.extend(cls._scan_text(f"skus[{idx}].spec_value", str(sku["spec_value"])))
 
         blocked = any(i.severity == "BLOCK" for i in issues)
+        # 无品牌商品商标/认证词与 3C 充电头搭售高危雷区检查（WARN）
+        _ = cat_id  # 预留类目扩展位
+        is_unbranded = str(brand_id or "").strip() in ("", "2100000000")
+        text_fields: list[tuple[str, str]] = [
+            ("title", t_clean),
+            ("short_title", st_clean),
+            ("desc_text", (desc_text or "").strip()),
+        ]
+        if isinstance(attrs, dict):
+            for k, v in attrs.items():
+                text_fields.append((f"attrs.{k}", str(v or "")))
+        elif isinstance(attrs, list):
+            for item in attrs:
+                if isinstance(item, dict):
+                    k = str(item.get("attr_key") or item.get("name") or "attr")
+                    v = str(item.get("attr_value") or item.get("value") or "")
+                    text_fields.append((f"attrs.{k}", v))
+        if isinstance(skus, list):
+            for idx, sku in enumerate(skus):
+                if not isinstance(sku, dict):
+                    continue
+                for a in sku.get("sku_attrs") or []:
+                    if isinstance(a, dict):
+                        text_fields.append((f"skus[{idx}].{a.get('attr_key', 'spec')}", str(a.get("attr_value") or "")))
+                if sku.get("spec_value"):
+                    text_fields.append((f"skus[{idx}].spec_value", str(sku["spec_value"])))
+
+        if is_unbranded:
+            trademark_suggestion = (
+                "当前商品为无品牌（brand_id=2100000000），请清理未授权第三方商标/认证词（如 Qi2/MagSafe/苹果/Apple Watch），"
+                "改为中性客观兼容描述（如「磁吸无线快充」「多设备兼容」）"
+            )
+            for fname, fval in text_fields:
+                issues.extend(
+                    cls._scan_custom_keywords(
+                        fname,
+                        fval,
+                        keywords=cls.UNBRANDED_TRADEMARK_KEYWORDS,
+                        rule_name="无品牌商品疑似含未授权商标/品牌词",
+                        suggestion=trademark_suggestion,
+                        severity="WARN",
+                    )
+                )
+
+        charger_suggestion = (
+            "充电头/电源适配器属于国家强制 3C 认证（CCC）管控品类，搭售易触发审核驳回；"
+            "请上传完整 CCC 证书（资质 1111492），或改为不含充电头的纯线材/配件套装"
+        )
+        for fname, fval in text_fields:
+            if fname.startswith("attrs.") or fname == "short_title":
+                continue
+            issues.extend(
+                cls._scan_custom_keywords(
+                    fname,
+                    fval,
+                    keywords=cls.CCC_CHARGER_BUNDLE_KEYWORDS,
+                    rule_name="疑似搭售3C强制认证充电头",
+                    suggestion=charger_suggestion,
+                    severity="WARN",
+                )
+            )
+
         return ComplianceReport(ok=not blocked, blocked=blocked, issues=issues)
 
     @classmethod
     def suggest_audit_reject_fix(cls, reason: str) -> str:
         norm = cls._normalize(reason)
+        if any(k in norm for k in ("相似品", "同款")):
+            return "检测到店铺存在同款/高度相似商品，请差异化主图与标题卖点，或下架/合并重复铺货商品。"
+        if any(k in norm for k in ("无线电", "srrc", "核准")):
+            return "类目涉及无线电发射设备型号核准认证（1111505），请补齐有效 SRRC 核准证或核对对应合规类目。"
+        if any(k in norm for k in ("magsafe", "qi2", "苹果", "侵权", "品牌", "授权", "商标")):
+            return "无品牌授权时请统一选择无品牌（brand_id=2100000000），并清理标题/属性/详情中的 Qi2、MagSafe、苹果等第三方商标词。"
+        if any(k in norm for k in ("主图", "展示物", "一致", "图片", "水印", "二维码", "牛皮癣", "模糊", "文字过多", "logo")):
+            return "更换无水印、无牛皮癣贴字、且与实际发货清单一致的纯商品实拍/白底主图（避免首图出现非卖陪衬手机/手表）。"
+        if any(k in norm for k in ("充电头", "3c", "资质", "ccc", "合格证", "许可")):
+            return "按类目要求补齐 3C（1111492）或行业资质证号及证明照片；若仅搭售充电头，建议改为不含充电头的纯配件套装。"
         if any(k in norm for k in ("极限", "违禁", "夸大", "广告法", "虚假宣传", "疗效")):
             return "清理标题/详情中的绝对化极限词或功效承诺，改为客观参数描述后重新提交。"
-        if any(k in norm for k in ("图片", "水印", "二维码", "牛皮癣", "模糊", "文字过多", "logo")):
-            return "更换无水印、无二维码及牛皮癣促销贴字的清晰商品实拍/白底主图。"
         if any(k in norm for k in ("类目", "错放", "属性")):
             return "核对商品所属叶子类目与必填属性枚举值，必要时调整正确类目后再提审。"
-        if any(k in norm for k in ("品牌", "授权", "商标")):
-            return "无品牌授权时请统一选择无品牌（brand_id=2100000000），并去掉标题中的未授权品牌词。"
         if any(k in norm for k in ("价格", "低价", "虚高", "邮费")):
             return "检查 SKU 售价与运费模板设置是否合理，避免异常低价引流或高邮费。"
-        if any(k in norm for k in ("3c", "资质", "ccc", "合格证", "许可")):
-            return "按类目要求补齐 3C/行业资质证号及清晰证明材料照片后重新送审。"
         return "请对照驳回原因修改标题、主图或类目属性后重新提交审核。"

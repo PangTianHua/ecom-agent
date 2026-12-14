@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from src.agent.margin_guard import MarginGuardrail
 from src.channels.base import ChannelAdapter
-from src.storage import Storage
+
+if TYPE_CHECKING:
+    from src.storage import Storage
 
 
 async def build_daily_ops_brief(

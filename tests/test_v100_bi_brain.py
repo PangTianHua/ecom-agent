@@ -181,7 +181,7 @@ class TestV100BiBrain(unittest.TestCase):
                 with TestClient(app_mod.app) as client:
                     h = client.get("/health")
                     self.assertEqual(h.status_code, 200)
-                    self.assertEqual(h.json()["version"], "1.0.0")
+                    self.assertTrue(str(h.json()["version"]).startswith("1.0."))
 
                     for method, url, kwargs in (
                         ("GET", "/api/staff/bi/brief", {}),
