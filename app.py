@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from src.agent import ALLOWED_MEMORY_SLOTS, CardPayload, LangGraphEcomAgent
+from src.agent.audit_diagnoser import build_product_audit_diagnosis
 from src.agent.bi_brain import build_daily_ops_brief, diagnose_store_health
 from src.agent.bi_sql import BiSqlSandboxError, ReadOnlyBiSqlSandbox
 from src.agent.compliance import ProductComplianceChecker
@@ -167,7 +168,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="微信小店智能客服 Agent (LangGraph v1.x)",
-    version="1.0.0",
+    version="1.0.1",
     lifespan=lifespan,
     docs_url="/docs" if settings.enable_api_docs else None,
     redoc_url="/redoc" if settings.enable_api_docs else None,
@@ -502,7 +503,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "1.0.0",
+        "version": "1.0.1",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,
@@ -630,6 +631,8 @@ async def wechat_callback(
     if event_name == "commkf_send_msg_to_kf":
         event_detail["raw_preview"] = json.dumps(payload, ensure_ascii=False)[:600]
     storage.add_event("webhook_received", client_ip, event_detail)
+    storage.set_setting("last_wechat_webhook_ts", str(int(time.time())))
+    storage.set_setting("last_wechat_webhook_event", event_name or "unknown")
 
     if event_name in PROACTIVE_OPS_EVENTS:
         asyncio.create_task(orchestrator.handle_wechat_ops_event(event_name, payload))
@@ -1242,6 +1245,11 @@ class StaffProductStockRequest(BaseModel):
     num: int = Field(ge=0, le=10000000)
 
 
+class StaffAuditNoteRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+    field: str = ""
+
+
 @app.get("/api/staff/products", dependencies=[Depends(require_admin_access)])
 async def staff_list_all_products(status: str = Query(default="all")) -> dict[str, Any]:
     raw = (status or "all").strip().lower()
@@ -1380,10 +1388,39 @@ async def staff_update_product_api(product_id: str, req: StaffProductUpdateReque
     storage.add_event("staff_product_updated", "web_admin", {"product_id": product_id, "ok": res.get("ok"), "listing": req.listing})
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "更新商品失败"))
+    storage.mark_product_audit_remediated(product_id)
     detail = await adapter.get_product_detail(product_id, data_type=3)
     if detail:
         res["rag_sync"] = await sync_product_to_rag(rag, detail)
     return res
+
+
+@app.get("/api/staff/products/{product_id}/audit-diagnosis", dependencies=[Depends(require_admin_access)])
+async def staff_diagnose_product_audit_api(product_id: str) -> dict[str, Any]:
+    res = await build_product_audit_diagnosis(adapter, storage, product_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "诊断商品审核失败"))
+    return res
+
+
+@app.post("/api/staff/products/{product_id}/audit-note", dependencies=[Depends(require_admin_access)])
+async def staff_add_product_audit_note_api(product_id: str, req: StaffAuditNoteRequest) -> dict[str, Any]:
+    reason = req.reason.strip()
+    field = req.field.strip()
+    failed_items = [{"field": field, "reasons": [reason], "applicable_strategy_flag_list": []}] if (field or reason) else []
+    fix_hint = ProductComplianceChecker.suggest_audit_reject_fix(reason)
+    record = storage.add_product_audit_record(
+        product_id=product_id,
+        event_type="manual_note",
+        status=2,
+        reason=reason,
+        failed_items=failed_items,
+        fix_hint=fix_hint,
+        remediated=False,
+    )
+    storage.add_event("staff_product_audit_note", "web_admin", {"product_id": product_id, "reason": reason})
+    diagnosis = await build_product_audit_diagnosis(adapter, storage, product_id)
+    return {"status": "ok", "record": record, "diagnosis": diagnosis}
 
 
 @app.post("/api/staff/products/{product_id}/auditfree", dependencies=[Depends(require_admin_access)])

@@ -79,6 +79,7 @@ STAFF_OPS_SYSTEM_PROMPT = """你是本店管理员专属的「微信小店商品
    - **免审快通道 vs 全量改品**：对**在售商品**仅修改售价、库存、运费模板、售后地址、七天无理由或发货方式时，优先调用 `staff_auditfree_update_product` 或 `staff_update_stock`（即时生效、无需重审！）；如需修改标题、短标题、详情卖点、属性或增删 SKU，调用 `staff_update_product`（后端会自动深合并保留未改动的 SKU 与必填属性）。
    - **库存盘点与流水**：调 `staff_update_stock`（`add`/`sub`/`set`，单 SKU 自动识别）实时改库存；调 `staff_get_stock_flow` 查近 1~180 天库存变动流水。
    - **撤回审核与删除**：商品卡在审核中（`edit_status=2`）时调 `staff_cancel_product_audit` 撤回；仅当管理员明确指令永久删除商品时，才调用 `staff_delete_product(confirm_delete=true)`。
+   - **审核失败排查与闭环整改（`v1.0.1`）**：遇到商品审核失败或 `edit_status=3` 时，优先调用 `staff_diagnose_audit_failure(product_id)` 获取真实回调驳回原因、受限场景、类目错放与合规雷区诊断，再按整改方案调用 `staff_update_product(..., listing=1)` 改稿重提（若涉及缺失类目强制资质或需人工更换图片，向管理员清晰说明并确认后再提交）。
 3. **成本毛利底线、优惠券/秒杀营销与订单履约（`v0.9.0`）**：
    - **成本与毛利护栏**：调 `staff_set_sku_cost` / `staff_list_sku_costs` 维护 SKU 成本价与最低毛利率底线；改价、发券或设秒杀时系统会自动拦截亏本或击穿毛利底线的方案。
    - **优惠券与限时抢购**：调 `staff_create_coupon` / `staff_list_coupons` / `staff_update_coupon_status` 管理满减/直减/折扣券；调 `staff_create_flash_sale` / `staff_list_flash_sales` / `staff_stop_flash_sale` 管理限时抢购。

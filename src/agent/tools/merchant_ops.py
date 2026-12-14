@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -11,7 +11,9 @@ from src.agent.permissions import PermissionLevel, ToolDomain
 from src.agent.state import BuyerRuntimeContext
 from src.agent.tools.registry import ToolRegistry, ToolSpec
 from src.channels.base import ChannelAdapter
-from src.storage import Storage
+
+if TYPE_CHECKING:
+    from src.storage import Storage
 
 
 class StaffSetCostArgs(BaseModel):

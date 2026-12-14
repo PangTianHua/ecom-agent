@@ -170,3 +170,17 @@ class ChannelAdapter(ABC):
 
     async def get_funds_flow_list(self, *, days: int = 7, page_size: int = 15) -> dict[str, Any]:
         return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持查询资金流水", "flows": []}
+
+    # ---- v1.0.1 审核失败诊断与发品前校验 ----
+
+    async def get_product_restricted_info(self, product_ids: list[str]) -> dict[str, Any]:
+        """查询商品受限场景信息（/channels/ec/product/getproductrestrictedinfo）"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持查询受限场景", "items": []}
+
+    async def check_product_category_match(self, title: str, head_imgs: list[str], cat_id: str) -> dict[str, Any]:
+        """检测商品类目是否错放（/channels/ec/product/category/classify req_type=2）"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持类目错放检测", "wrong_cat": False}
+
+    async def category_precheck(self, cat_id: str = "") -> dict[str, Any]:
+        """发品前店铺与类目权限/保证金校验（/channels/ec/product/categoryprecheck）"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持发品前校验", "all_pass": True, "fail_reasons": []}

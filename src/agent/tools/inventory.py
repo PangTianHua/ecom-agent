@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from src.agent.audit_diagnoser import build_product_audit_diagnosis
 from src.agent.compliance import ProductComplianceChecker
 from src.agent.margin_guard import MarginGuardrail
 from src.agent.permissions import PermissionLevel, ToolDomain
@@ -13,6 +14,9 @@ from src.agent.state import BuyerRuntimeContext
 from src.agent.tools.registry import ToolRegistry, ToolSpec
 from src.channels.base import ChannelAdapter
 from src.rag import LocalKnowledgeRAG
+
+if TYPE_CHECKING:
+    from src.storage import Storage
 
 
 class LowStockCheckArgs(BaseModel):
@@ -130,6 +134,7 @@ def register_inventory_tools(
     adapter: ChannelAdapter,
     rag: LocalKnowledgeRAG | None = None,
     margin_guard: MarginGuardrail | None = None,
+    storage: Storage | None = None,
 ) -> None:
     """
     商家商品与库存管理域工具（严格限定 allowed_roles=("staff", "admin")，对买家 buyer 彻底不可见且禁止调用）。
@@ -179,7 +184,16 @@ def register_inventory_tools(
         detail = await adapter.get_product_detail(pid, data_type=3)
         if not detail:
             return {"ok": False, "errmsg": f"未找到商品 {pid}"}
+        if storage is not None and pid:
+            records = storage.list_product_audit_records(pid, limit=5)
+            detail["audit_history"] = records
+            reject_rec = next((r for r in records if int(r.get("status", 0) or 0) in (2, 13, 14, 15, 20) and r.get("reason")), None)
+            detail["latest_reject_reason"] = str(reject_rec.get("reason") or "") if reject_rec else ""
         return detail
+
+    async def handle_staff_diagnose_audit_failure(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
+        pid = str(args.get("product_id") or "").strip()
+        return await build_product_audit_diagnosis(adapter, storage, pid)
 
     async def handle_staff_list_product(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
         pid = str(args.get("product_id") or "").strip()
@@ -463,6 +477,8 @@ def register_inventory_tools(
         listing_val = int(args.get("listing", 1))
         res = await adapter.update_product(pid, patch, listing=listing_val)
         if res.get("ok"):
+            if storage is not None:
+                storage.mark_product_audit_remediated(pid)
             warns = [i.to_dict() for i in report.issues if i.severity == "WARN"]
             if warns:
                 res["compliance_warnings"] = warns
@@ -552,7 +568,7 @@ def register_inventory_tools(
     registry.register(
         ToolSpec(
             name="staff_get_product_detail",
-            description="[商家专属] 查询指定商品的线上+草稿完整详情（含 status、edit_status、属性、SKU、运费模板）。",
+            description="[商家专属] 查询指定商品的线上+草稿完整详情（含 status、edit_status、属性、SKU、运费模板及本地审核驳回台账）。",
             domain=ToolDomain.INVENTORY,
             permission=PermissionLevel.L0_READ_PUBLIC,
             args_schema=StaffProductIdArgs,
@@ -560,6 +576,21 @@ def register_inventory_tools(
             allowed_roles=("staff", "admin"),
             enabled=True,
             tags=("inventory", "staff_only", "merchant_ops"),
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="staff_diagnose_audit_failure",
+            description="[商家专属] 综合诊断商品审核失败或经营受限原因（融合本地审核回调台账、微信受限场景、类目错放检测、发品前校验与合规雷区扫描，输出可执行整改建议）。",
+            domain=ToolDomain.INVENTORY,
+            permission=PermissionLevel.L0_READ_PUBLIC,
+            args_schema=StaffProductIdArgs,
+            handler=handle_staff_diagnose_audit_failure,
+            allowed_roles=("staff", "admin"),
+            enabled=True,
+            timeout_s=25.0,
+            tags=("inventory", "staff_only", "merchant_ops", "audit"),
         )
     )
 

@@ -382,6 +382,13 @@ class WeChatShopAdapter(ChannelAdapter):
                 "edit_status": edit_status,
                 "edit_status_text": self.EDIT_STATUS_MAP.get(edit_status, f"状态:{edit_status}"),
                 "audit_info": raw.get("audit_info") or {},
+                "info_score": raw.get("info_score") or {},
+                "product_qua_infos": base_obj.get("product_qua_infos") or [],
+                "qualifications": base_obj.get("qualifications") or [],
+                "short_title": str(base_obj.get("short_title") or ""),
+                "head_imgs": list(base_obj.get("head_imgs") or []),
+                "desc_info": base_obj.get("desc_info") or {},
+                "cats": base_obj.get("cats") or [],
                 "after_sale_info": base_obj.get("after_sale_info") or {},
                 "brand_id": str(base_obj.get("brand_id") or ""),
                 "deliver_method": base_obj.get("deliver_method", 0),
@@ -1932,3 +1939,121 @@ class WeChatShopAdapter(ChannelAdapter):
             except Exception:
                 return None
         return None
+
+    # ---- v1.0.1 审核失败诊断与发品前校验 ----
+
+    _RESTRICTED_SCENE_MAP = {
+        1: "直播间",
+        2: "短视频",
+        3: "商品分享",
+        4: "店铺主页",
+        5: "搜索",
+        6: "广告",
+        7: "分销/优选联盟",
+        8: "商品推荐",
+        9: "商品售卖",
+        10: "隐藏不合规信息",
+    }
+    _RESTRICTED_SOURCE_MAP = {
+        1: "上架策略-低风险",
+        2: "相似品限制",
+        3: "隐藏图片",
+        4: "试运营类目限制",
+        5: "橱窗隐藏",
+        6: "极简模式",
+        7: "售卖限制",
+        8: "库存限制",
+    }
+
+    async def get_product_restricted_info(self, product_ids: list[str]) -> dict[str, Any]:
+        pids = [str(p).strip() for p in (product_ids or []) if str(p).strip()][:50]
+        if not pids:
+            return {"ok": True, "errcode": 0, "items": []}
+        try:
+            raw = await self._post_api_raw(
+                "/channels/ec/product/getproductrestrictedinfo",
+                {"product_ids": pids},
+            )
+        except Exception as exc:
+            return {"ok": False, "errcode": -1, "errmsg": str(exc), "items": []}
+        if raw.get("errcode", 0) != 0:
+            return {
+                "ok": False,
+                "errcode": raw.get("errcode"),
+                "errmsg": str(raw.get("errmsg") or "查询商品受限场景失败"),
+                "items": [],
+            }
+        items: list[dict[str, Any]] = []
+        raw_list = raw.get("restricted_info_list") or raw.get("list") or raw.get("data") or []
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                if not isinstance(entry, dict):
+                    continue
+                pid = str(entry.get("product_id") or "")
+                scenes_raw = entry.get("restricted_scenes") or entry.get("scenes") or []
+                scenes: list[dict[str, Any]] = []
+                for sc in scenes_raw if isinstance(scenes_raw, list) else []:
+                    if not isinstance(sc, dict):
+                        continue
+                    s_code = int(sc.get("scene", 0) or 0)
+                    src_code = int(sc.get("source", 0) or 0)
+                    scenes.append(
+                        {
+                            "scene": s_code,
+                            "scene_name": self._RESTRICTED_SCENE_MAP.get(s_code, f"场景:{s_code}"),
+                            "source": src_code,
+                            "source_name": self._RESTRICTED_SOURCE_MAP.get(src_code, f"来源:{src_code}"),
+                        }
+                    )
+                items.append({"product_id": pid, "restricted_scenes": scenes})
+        return {"ok": True, "errcode": 0, "items": items}
+
+    async def check_product_category_match(self, title: str, head_imgs: list[str], cat_id: str) -> dict[str, Any]:
+        t = str(title or "").strip()
+        cid = str(cat_id or "").strip()
+        imgs = [str(u).strip() for u in (head_imgs or []) if str(u).strip()][:5]
+        if not t or not cid:
+            return {"ok": False, "errcode": -1, "errmsg": "缺少 title 或 cat_id", "wrong_cat": False}
+        try:
+            raw = await self._post_api_raw(
+                "/channels/ec/product/category/classify",
+                {"req_type": 2, "title": t, "head_imgs": imgs, "cat_id": cid},
+            )
+        except Exception as exc:
+            return {"ok": False, "errcode": -1, "errmsg": str(exc), "wrong_cat": False}
+        if raw.get("errcode", 0) != 0:
+            return {
+                "ok": False,
+                "errcode": raw.get("errcode"),
+                "errmsg": str(raw.get("errmsg") or "类目错放检测失败"),
+                "wrong_cat": False,
+            }
+        return {
+            "ok": True,
+            "errcode": 0,
+            "wrong_cat": bool(raw.get("wrong_cat", False)),
+            "cat_list": raw.get("cat_list") or [],
+        }
+
+    async def category_precheck(self, cat_id: str = "") -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if str(cat_id or "").strip():
+            payload["cat_id"] = str(cat_id).strip()
+        try:
+            raw = await self._post_api_raw("/channels/ec/product/categoryprecheck", payload)
+        except Exception as exc:
+            return {"ok": False, "errcode": -1, "errmsg": str(exc), "all_pass": True, "fail_reasons": []}
+        if raw.get("errcode", 0) != 0:
+            return {
+                "ok": False,
+                "errcode": raw.get("errcode"),
+                "errmsg": str(raw.get("errmsg") or "发品前校验失败"),
+                "all_pass": False,
+                "fail_reasons": [],
+            }
+        return {
+            "ok": True,
+            "errcode": 0,
+            "all_pass": bool(raw.get("all_pass", True)),
+            "fail_reasons": list(raw.get("fail_reasons") or []),
+        }

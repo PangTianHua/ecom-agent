@@ -18,6 +18,48 @@ from src.storage import (
 )
 
 
+def parse_wechat_audit_info(audit_info_raw: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """解析微信小店 ProductSpuAudit.audit_info（JSON 字符串或 dict），提取字段级驳回原因。"""
+    parsed: dict[str, Any] = {}
+    if isinstance(audit_info_raw, dict):
+        parsed = dict(audit_info_raw)
+    elif isinstance(audit_info_raw, str):
+        raw_s = audit_info_raw.strip()
+        if raw_s.startswith("{") or raw_s.startswith("["):
+            try:
+                loaded = json.loads(raw_s)
+                if isinstance(loaded, dict):
+                    parsed = loaded
+            except Exception:
+                return ([], {})
+    if not parsed:
+        return ([], {})
+
+    busi = parsed.get("busi_audit_info") if isinstance(parsed.get("busi_audit_info"), dict) else {}
+    item_list = busi.get("item_list") if isinstance(busi.get("item_list"), list) else []
+    failed_items: list[dict[str, Any]] = []
+    for item in item_list:
+        if not isinstance(item, dict):
+            continue
+        field = str(item.get("busi_show_field_api") or "").strip()
+        reasons: list[str] = []
+        for mr in item.get("multi_failed_reasons") or []:
+            if isinstance(mr, dict):
+                r_txt = str(mr.get("audit_reason") or "").strip()
+                if r_txt and r_txt not in reasons:
+                    reasons.append(r_txt)
+        flags = list(item.get("applicable_strategy_flag_list") or [])
+        if field or reasons or flags:
+            failed_items.append(
+                {
+                    "field": field,
+                    "reasons": reasons,
+                    "applicable_strategy_flag_list": flags,
+                }
+            )
+    return (failed_items, parsed)
+
+
 class SessionOrchestrator:
     """
     核心会话编排层（对接 LangGraph v1.x 统一状态图）：
@@ -989,11 +1031,20 @@ class SessionOrchestrator:
                 self.adapter._invalidate_product_caches(pid or None)
 
             reason = str(info.get("reason") or "").strip()
-            audit_info = str(info.get("audit_info") or "").strip()
+            audit_info_raw = info.get("audit_info")
             if status == 3:
                 detail = await self.adapter.get_product_detail(pid, data_type=3) if pid else {}
                 rag_res = await sync_product_to_rag(self.agent.rag, detail) if detail else {"synced": False}
                 name = str((detail or {}).get("name") or pid)
+                if pid:
+                    self.storage.mark_product_audit_remediated(pid)
+                    self.storage.add_product_audit_record(
+                        product_id=pid,
+                        event_type="product_spu_audit",
+                        status=3,
+                        reason="审核通过",
+                        remediated=True,
+                    )
                 self.storage.add_event("wechat_product_audit_passed", pid or "wechat", {"product_id": pid, "name": name, "rag_sync": rag_res})
                 await self.notifier.notify_ops_event(
                     kind="ops_ok",
@@ -1004,17 +1055,46 @@ class SessionOrchestrator:
                 return {"handled": True, "event": event_name, "status": status, "product_id": pid}
 
             if status == 2:
-                reason_text = reason or audit_info[:180] or "未提供具体驳回原因"
+                failed_items, parsed_audit_info = parse_wechat_audit_info(audit_info_raw)
+                merged_reasons: list[str] = []
+                if reason:
+                    merged_reasons.append(reason)
+                for fi in failed_items:
+                    for r_txt in fi.get("reasons") or []:
+                        if r_txt and r_txt not in merged_reasons:
+                            merged_reasons.append(r_txt)
+                raw_fallback = str(audit_info_raw or "").strip() if not parsed_audit_info else ""
+                reason_text = "；".join(merged_reasons) or raw_fallback or "未提供具体驳回原因"
                 fix_hint = ProductComplianceChecker.suggest_audit_reject_fix(reason_text)
-                self.storage.add_event("wechat_product_audit_rejected", pid or "wechat", {"product_id": pid, "reason": reason_text})
+                if pid:
+                    self.storage.add_product_audit_record(
+                        product_id=pid,
+                        event_type="product_spu_audit",
+                        status=2,
+                        reason=reason_text,
+                        failed_items=failed_items,
+                        raw_audit_info=parsed_audit_info,
+                        fix_hint=fix_hint,
+                        remediated=False,
+                    )
+                self.storage.add_event(
+                    "wechat_product_audit_rejected",
+                    pid or "wechat",
+                    {"product_id": pid, "reason": reason_text, "failed_items": failed_items},
+                )
+                fields_line = ""
+                fields_list = [fi["field"] for fi in failed_items if fi.get("field")]
+                if fields_list:
+                    fields_line = f"**驳回字段**：`{', '.join(fields_list)}`\n"
                 await self.notifier.notify_ops_event(
                     kind="ops_alert",
                     title=f"商品审核被驳回 · {pid}",
                     body=(
                         f"**商品ID**：`{pid}`\n"
+                        f"{fields_line}"
                         f"**驳回原因**：{reason_text}\n"
                         f"**整改建议**：{fix_hint}\n\n"
-                        f"💡 可直接回复：`修改商品 {pid} ...` 让运营助手自动改稿提审"
+                        f"💡 可直接回复：`诊断并修复审核失败商品 {pid}` 让运营助手自动排查并改稿提审"
                     ),
                     extra={"product_id": pid},
                 )
@@ -1046,6 +1126,15 @@ class SessionOrchestrator:
             if status in self._LISTING_ALERT_STATUS_MAP:
                 status_label = self._LISTING_ALERT_STATUS_MAP[status]
                 await remove_product_from_rag(self.agent.rag, pid)
+                if pid:
+                    self.storage.add_product_audit_record(
+                        product_id=pid,
+                        event_type="product_spu_listing",
+                        status=status,
+                        reason=reason or status_label,
+                        fix_hint=ProductComplianceChecker.suggest_audit_reject_fix(reason or status_label),
+                        remediated=False,
+                    )
                 self.storage.add_event(
                     "wechat_product_platform_delisted",
                     pid or "wechat",

@@ -144,6 +144,20 @@ class Storage:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (product_id, sku_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS product_audit_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    product_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    status INTEGER DEFAULT 0,
+                    reason TEXT DEFAULT '',
+                    failed_items_json TEXT DEFAULT '[]',
+                    raw_audit_info_json TEXT DEFAULT '{}',
+                    fix_hint TEXT DEFAULT '',
+                    remediated INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_product_audit_pid_id ON product_audit_records(product_id, id DESC);
                 """
             )
             # 兼容已有老库：无损增量迁移新增列
@@ -1046,3 +1060,85 @@ class Storage:
                 (pid, sid),
             )
             return cur.rowcount > 0
+
+    # ---------------- 商品审核与违规台账 (v1.0.1) ----------------
+
+    def add_product_audit_record(
+        self,
+        product_id: str,
+        event_type: str,
+        *,
+        status: int = 0,
+        reason: str = "",
+        failed_items: list[dict[str, Any]] | None = None,
+        raw_audit_info: dict[str, Any] | None = None,
+        fix_hint: str = "",
+        remediated: bool = False,
+    ) -> dict[str, Any]:
+        pid = str(product_id or "").strip()
+        ts = now_iso()
+        failed_json = json.dumps(failed_items or [], ensure_ascii=False)
+        raw_json = json.dumps(raw_audit_info or {}, ensure_ascii=False)
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO product_audit_records (
+                    product_id, event_type, status, reason,
+                    failed_items_json, raw_audit_info_json, fix_hint, remediated, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pid,
+                    str(event_type or "product_spu_audit"),
+                    int(status or 0),
+                    str(reason or "").strip(),
+                    failed_json,
+                    raw_json,
+                    str(fix_hint or "").strip(),
+                    1 if remediated else 0,
+                    ts,
+                ),
+            )
+            row = conn.execute("SELECT * FROM product_audit_records WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return self._format_product_audit_row(dict(row)) if row else {}
+
+    @staticmethod
+    def _format_product_audit_row(item: dict[str, Any]) -> dict[str, Any]:
+        try:
+            item["failed_items"] = json.loads(item.pop("failed_items_json", "[]") or "[]")
+        except Exception:
+            item["failed_items"] = []
+        try:
+            item["raw_audit_info"] = json.loads(item.pop("raw_audit_info_json", "{}") or "{}")
+        except Exception:
+            item["raw_audit_info"] = {}
+        item["remediated"] = bool(item.get("remediated"))
+        return item
+
+    def list_product_audit_records(self, product_id: str = "", limit: int = 20) -> list[dict[str, Any]]:
+        pid = str(product_id or "").strip()
+        lim = max(1, min(int(limit or 20), 200))
+        with self._conn() as conn:
+            if pid:
+                rows = conn.execute(
+                    "SELECT * FROM product_audit_records WHERE product_id = ? ORDER BY id DESC LIMIT ?",
+                    (pid, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM product_audit_records ORDER BY id DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+        return [self._format_product_audit_row(dict(r)) for r in rows]
+
+    def mark_product_audit_remediated(self, product_id: str) -> int:
+        pid = str(product_id or "").strip()
+        if not pid:
+            return 0
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE product_audit_records SET remediated = 1 WHERE product_id = ? AND remediated = 0",
+                (pid,),
+            )
+            return int(cur.rowcount or 0)
