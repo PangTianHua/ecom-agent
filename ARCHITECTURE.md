@@ -1,6 +1,6 @@
 # 微信小店智能客服与商家运营 Agent · 架构总览
 
-> **当前版本 `v0.7.0`（LangGraph v1.x 模块化 + `pb-server` Docker 混合部署架构）**。本文为高层架构速览，完整细节请查阅 `docs/` 目录下的专题文档：
+> **当前版本 `v0.8.0`（LangGraph v1.x 模块化 + `pb-server` Docker 混合部署架构）**。本文为高层架构速览，完整细节请查阅 `docs/` 目录下的专题文档：
 > - 业务闭环、运营 SOP 与微信平台规则：[docs/01-业务文档.md](./docs/01-业务文档.md)
 > - 技术栈、LangGraph 核心源码、RAG、飞书桥与 API 契约：[docs/02-技术文档.md](./docs/02-技术文档.md)
 > - 产品体验设计、8 层角色隔离与安全威胁模型：[docs/03-设计文档.md](./docs/03-设计文档.md)
@@ -31,7 +31,7 @@ flowchart TD
         Perm["8 层角色隔离与权限引擎（L0-L5 / 0-Token 红线 / IDOR 隔离 / staff 专属）"]
         Sandbox["自研双层沙箱（ToolSandbox 只读并发 + SafeMathSandbox AST）"]
         Memory["长短期分层记忆（Checkpointer + SqliteMemoryStore 客观槽位）"]
-        Tools["声明式 ToolRegistry（21 工具：17 启用 [含 8 个运营工具] + 4 禁用扩展位）"]
+        Tools["声明式 ToolRegistry（27 工具：24 启用 [含 15 个运营工具] + 3 禁用扩展位）"]
         HITL["原生 interrupt() + Command(resume=APPROVE/REJECT/ESCALATE)"]
     end
 

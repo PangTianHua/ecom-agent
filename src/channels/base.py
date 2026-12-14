@@ -83,3 +83,29 @@ class ChannelAdapter(ABC):
     async def create_product(self, payload: dict[str, Any]) -> dict[str, Any]:
         """新建并发布商品（支持自动补齐默认运费模板、售后地址、无品牌等字段）"""
         return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持新建商品"}
+
+    async def update_product(self, product_id: str, patch: dict[str, Any], *, listing: int = 1) -> dict[str, Any]:
+        """全量深合并修改商品（草稿+提审/上架）"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持修改商品"}
+
+    async def update_product_auditfree(self, product_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        """免审更新在售商品线上字段（售价/库存/运费模板/售后地址/七天无理由等）"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持免审更新商品"}
+
+    async def cancel_product_audit(self, product_id: str) -> dict[str, Any]:
+        """撤回商品审核（edit_status=2 -> 1）"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持撤回商品审核"}
+
+    async def delete_product(self, product_id: str) -> dict[str, Any]:
+        """删除商品"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持删除商品"}
+
+    async def update_product_stock(self, product_id: str, sku_id: str, diff_type: int, num: int) -> dict[str, Any]:
+        """实时调整 SKU 库存（diff_type: 1=增加, 2=减少, 3=设置）"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持快速修改库存"}
+
+    async def get_product_stock_flow(
+        self, product_id: str, sku_id: str = "", *, days: int = 7, page_size: int = 20
+    ) -> dict[str, Any]:
+        """查询指定 SKU 库存变更流水"""
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持查询库存流水", "flows": []}

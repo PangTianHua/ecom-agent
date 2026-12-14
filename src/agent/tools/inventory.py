@@ -1,25 +1,21 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from src.agent.compliance import ProductComplianceChecker
 from src.agent.permissions import PermissionLevel, ToolDomain
+from src.agent.product_kb_sync import remove_product_from_rag, sync_product_to_rag
 from src.agent.state import BuyerRuntimeContext
 from src.agent.tools.registry import ToolRegistry, ToolSpec
 from src.channels.base import ChannelAdapter
+from src.rag import LocalKnowledgeRAG
 
 
 class LowStockCheckArgs(BaseModel):
     threshold: int = Field(default=5, ge=0, le=1000, description="低库存预警阈值")
-
-
-class AdjustStockExtensionArgs(BaseModel):
-    product_id: str = Field(description="商品 ID")
-    sku_id: str = Field(default="", description="SKU ID")
-    delta: int = Field(description="库存增减量（正数补货，负数扣减）")
-    reason: str = Field(default="商家库存调整", description="变更原因")
 
 
 class StaffListProductsArgs(BaseModel):
@@ -63,9 +59,76 @@ class StaffCreateProductArgs(BaseModel):
     brand_id: str = Field(default="2100000000", description="品牌 ID，无品牌统一填 2100000000")
     seven_day_return: int = Field(default=1, ge=0, le=3, description="七天无理由：1=支持（默认），0=不支持")
     listing: int = Field(default=1, ge=0, le=1, description="1=创建后立即提交审核并上架（默认），0=仅保存草稿")
+    express_template_id: str = Field(default="", description="可选：自定义运费模板 ID（留空自动用店铺默认模板）")
+    after_sale_address_id: str = Field(default="", description="可选：自定义售后退货地址 ID（留空自动用店铺默认地址）")
+    deliver_method: int = Field(default=0, ge=0, le=3, description="发货方式：0=快递发货（默认），1=无需快递（手机号），3=无需快递（可选账号）")
 
 
-def register_inventory_tools(registry: ToolRegistry, adapter: ChannelAdapter) -> None:
+class StaffComplianceCheckArgs(BaseModel):
+    title: str = Field(default="", description="商品标题")
+    short_title: str = Field(default="", description="短标题")
+    desc_text: str = Field(default="", description="商品详情文案")
+    aftersale_desc: str = Field(default="", description="售后说明")
+    attrs_json: str = Field(default="{}", description="商品属性 JSON")
+    skus_json: str = Field(default="[]", description="SKU 列表 JSON")
+
+
+class StaffUpdateProductArgs(BaseModel):
+    product_id: str = Field(description="目标商品 product_id")
+    title: str | None = Field(default=None, description="可选：新商品标题（最多 60 字）")
+    short_title: str | None = Field(default=None, description="可选：新短标题（最多 20 字）")
+    desc_text: str | None = Field(default=None, description="可选：新详情图文卖点描述")
+    aftersale_desc: str | None = Field(default=None, description="可选：新售后说明")
+    attrs_json: str | None = Field(default=None, description="可选：增量合并的属性 JSON 对象（仅更新传入属性，保留原有属性）")
+    skus_patch_json: str | None = Field(
+        default=None,
+        description='可选：SKU 增量修改 JSON 数组，例：[{"sku_id":"123","sale_price_yuan":49.9,"stock_num":80}]',
+    )
+    weight_g: int | None = Field(default=None, ge=1, le=500000, description="可选：新毛重（克）")
+    express_template_id: str | None = Field(default=None, description="可选：新运费模板 ID")
+    after_sale_address_id: str | None = Field(default=None, description="可选：新售后地址 ID")
+    seven_day_return: int | None = Field(default=None, ge=0, le=3, description="可选：七天无理由 1/0")
+    listing: int = Field(default=1, ge=0, le=1, description="1=修改后立即提审上架（默认），0=仅存草稿")
+
+
+class StaffAuditfreeUpdateArgs(BaseModel):
+    product_id: str = Field(description="目标在售商品 product_id")
+    skus_patch_json: str | None = Field(
+        default=None,
+        description='可选：SKU 免审调价/改库存 JSON 数组，例：[{"sku_id":"123","sale_price_yuan":45.0,"stock_num":50}]',
+    )
+    weight_g: int | None = Field(default=None, ge=1, le=500000, description="可选：新毛重（克）")
+    express_template_id: str | None = Field(default=None, description="可选：新运费模板 ID")
+    after_sale_address_id: str | None = Field(default=None, description="可选：新售后地址 ID")
+    seven_day_return: int | None = Field(default=None, ge=0, le=3, description="可选：七天无理由 1/0")
+    deliver_method: int | None = Field(default=None, ge=0, le=3, description="可选：发货方式 0/1/3")
+    hide_in_window: int | None = Field(default=None, ge=0, le=1, description="可选：橱窗隐藏 0/1")
+
+
+class StaffDeleteProductArgs(BaseModel):
+    product_id: str = Field(description="目标商品 product_id")
+    confirm_delete: bool = Field(default=False, description="不可恢复操作确认：仅当管理员明确要求删除商品时传 true")
+
+
+class StaffUpdateStockArgs(BaseModel):
+    product_id: str = Field(description="目标商品 product_id")
+    sku_id: str = Field(default="", description="SKU ID（单 SKU 商品可留空自动识别）")
+    mode: Literal["add", "sub", "set"] = Field(default="set", description="变更方式：add=增加 | sub=减少 | set=设置为目标库存")
+    num: int = Field(ge=0, le=10000000, description="数量（非负整数）")
+
+
+class StaffStockFlowArgs(BaseModel):
+    product_id: str = Field(description="目标商品 product_id")
+    sku_id: str = Field(default="", description="SKU ID（单 SKU 商品可留空自动识别）")
+    days: int = Field(default=7, ge=1, le=180, description="回溯天数（1~180 天，默认 7）")
+    page_size: int = Field(default=20, ge=1, le=50, description="返回条数（默认 20）")
+
+
+def register_inventory_tools(
+    registry: ToolRegistry,
+    adapter: ChannelAdapter,
+    rag: LocalKnowledgeRAG | None = None,
+) -> None:
     """
     商家商品与库存管理域工具（严格限定 allowed_roles=("staff", "admin")，对买家 buyer 彻底不可见且禁止调用）。
     """
@@ -121,6 +184,10 @@ def register_inventory_tools(registry: ToolRegistry, adapter: ChannelAdapter) ->
         res = await adapter.list_product(pid)
         res["action"] = "listing"
         res["reason"] = str(args.get("reason") or "")
+        if res.get("ok") and rag is not None:
+            detail = await adapter.get_product_detail(pid, data_type=3)
+            if detail:
+                res["rag_sync"] = await sync_product_to_rag(rag, detail)
         return res
 
     async def handle_staff_delist_product(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
@@ -128,6 +195,8 @@ def register_inventory_tools(registry: ToolRegistry, adapter: ChannelAdapter) ->
         res = await adapter.delist_product(pid)
         res["action"] = "delisting"
         res["reason"] = str(args.get("reason") or "")
+        if res.get("ok") and rag is not None:
+            res["rag_sync"] = await remove_product_from_rag(rag, pid)
         return res
 
     async def handle_staff_search_categories(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
@@ -155,6 +224,8 @@ def register_inventory_tools(registry: ToolRegistry, adapter: ChannelAdapter) ->
         defaults = await adapter.get_default_logistics_and_address()
         rule["default_template"] = defaults.get("default_template")
         rule["default_address"] = defaults.get("default_address")
+        rule["available_templates"] = defaults.get("templates", [])
+        rule["available_addresses"] = defaults.get("addresses", [])
         return rule
 
     async def handle_staff_create_product(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
@@ -235,28 +306,223 @@ def register_inventory_tools(registry: ToolRegistry, adapter: ChannelAdapter) ->
             ]
 
         cat_id = str(args.get("cat_id") or "").strip()
+        title = str(args.get("title") or "").strip()
+        short_title = str(args.get("short_title") or "").strip()
+        desc_text = str(args.get("desc_text") or "").strip()
+        aftersale_desc = str(args.get("aftersale_desc") or "").strip()
+
+        report = ProductComplianceChecker.check_product(
+            title=title,
+            short_title=short_title,
+            desc_text=desc_text,
+            aftersale_desc=aftersale_desc,
+            attrs=attrs_payload,
+            skus=skus_payload,
+            require_title=True,
+        )
+        if report.blocked:
+            return {
+                "ok": False,
+                "compliance_blocked": True,
+                "issues": report.to_dict()["issues"],
+                "errmsg": "发品前合规质检未通过，请按 issues[].suggestion 修改违规词或问题字段后重试",
+            }
+
+        express_info: dict[str, Any] = {"weight": int(args.get("weight_g", 200) or 200)}
+        if args.get("express_template_id"):
+            express_info["template_id"] = str(args["express_template_id"]).strip()
+
+        listing_val = int(args.get("listing", 1))
         payload: dict[str, Any] = {
-            "title": str(args.get("title") or "").strip()[:60],
-            "short_title": str(args.get("short_title") or "").strip()[:20],
+            "title": title[:60],
+            "short_title": short_title[:20],
             "cats": [{"cat_id": cat_id}],
             "head_imgs": head_imgs[:9],
             "desc_info": {
                 "imgs": desc_imgs[:20],
-                "desc": str(args.get("desc_text") or "").strip(),
+                "desc": desc_text,
             },
             "attrs": attrs_payload,
             "skus": skus_payload,
-            "express_info": {"weight": int(args.get("weight_g", 200) or 200)},
-            "aftersale_desc": str(args.get("aftersale_desc") or "").strip(),
+            "express_info": express_info,
+            "aftersale_desc": aftersale_desc,
             "brand_id": str(args.get("brand_id") or "2100000000").strip(),
-            "deliver_method": 0,
+            "deliver_method": int(args.get("deliver_method", 0) or 0),
             "extra_service": {"seven_day_return": int(args.get("seven_day_return", 1))},
-            "listing": int(args.get("listing", 1)),
+            "listing": listing_val,
         }
-        return await adapter.create_product(payload)
+        if args.get("after_sale_address_id"):
+            payload["after_sale_info"] = {"after_sale_address_id": str(args["after_sale_address_id"]).strip()}
 
-    async def handle_adjust_stock_stub(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
-        return {"status": "extension_not_enabled", "message": "库存写接口为预留扩展位，接入微信小店 stock/update 后启用"}
+        res = await adapter.create_product(payload)
+        if res.get("ok"):
+            warns = [i.to_dict() for i in report.issues if i.severity == "WARN"]
+            if warns:
+                res["compliance_warnings"] = warns
+            pid = str(res.get("product_id") or "")
+            if pid and listing_val == 1 and rag is not None:
+                detail = await adapter.get_product_detail(pid, data_type=3)
+                if not detail:
+                    detail = {
+                        "product_id": pid,
+                        "name": title[:60],
+                        "status": 5,
+                        "sale_status": "在售",
+                        "price_yuan": round(min(s["sale_price"] for s in skus_payload) / 100.0, 2),
+                        "attrs": {a["attr_key"]: a["attr_value"] for a in attrs_payload},
+                        "skus": [
+                            {
+                                "spec": " / ".join(a["attr_value"] for a in s.get("sku_attrs") or []),
+                                "price": round(s["sale_price"] / 100.0, 2),
+                                "stock_num": s["stock_num"],
+                            }
+                            for s in skus_payload
+                        ],
+                        "aftersale_desc": aftersale_desc,
+                    }
+                res["rag_sync"] = await sync_product_to_rag(rag, detail)
+        return res
+
+    async def handle_staff_check_compliance(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
+        attrs_val: Any = {}
+        raw_attrs = args.get("attrs_json")
+        if isinstance(raw_attrs, str) and raw_attrs.strip():
+            try:
+                attrs_val = json.loads(raw_attrs)
+            except Exception:
+                attrs_val = {}
+        skus_val: Any = []
+        raw_skus = args.get("skus_json")
+        if isinstance(raw_skus, str) and raw_skus.strip():
+            try:
+                skus_val = json.loads(raw_skus)
+            except Exception:
+                skus_val = []
+        report = ProductComplianceChecker.check_product(
+            title=str(args.get("title") or ""),
+            short_title=str(args.get("short_title") or ""),
+            desc_text=str(args.get("desc_text") or ""),
+            aftersale_desc=str(args.get("aftersale_desc") or ""),
+            attrs=attrs_val,
+            skus=skus_val if isinstance(skus_val, list) else [],
+            require_title=False,
+        )
+        return report.to_dict()
+
+    async def handle_staff_update_product(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
+        pid = str(args.get("product_id") or "").strip()
+        patch: dict[str, Any] = {}
+        for key in ("title", "short_title", "desc_text", "aftersale_desc", "weight_g", "express_template_id", "after_sale_address_id", "seven_day_return"):
+            if args.get(key) is not None:
+                patch[key] = args[key]
+
+        attrs_for_check: Any = None
+        if args.get("attrs_json") is not None:
+            try:
+                attrs_parsed = json.loads(str(args["attrs_json"]) or "{}")
+            except Exception as exc:
+                return {"ok": False, "errmsg": f"attrs_json 不是合法 JSON：{exc}"}
+            patch["attrs"] = attrs_parsed
+            attrs_for_check = attrs_parsed
+
+        skus_for_check: list[dict[str, Any]] | None = None
+        if args.get("skus_patch_json") is not None:
+            try:
+                skus_parsed = json.loads(str(args["skus_patch_json"]) or "[]")
+            except Exception as exc:
+                return {"ok": False, "errmsg": f"skus_patch_json 不是合法 JSON：{exc}"}
+            if not isinstance(skus_parsed, list):
+                return {"ok": False, "errmsg": "skus_patch_json 必须是 JSON 数组"}
+            patch["skus_patch"] = skus_parsed
+            skus_for_check = skus_parsed
+
+        report = ProductComplianceChecker.check_product(
+            title=str(patch.get("title") or ""),
+            short_title=str(patch.get("short_title") or ""),
+            desc_text=str(patch.get("desc_text") or ""),
+            aftersale_desc=str(patch.get("aftersale_desc") or ""),
+            attrs=attrs_for_check,
+            skus=skus_for_check,
+            require_title=False,
+        )
+        if report.blocked:
+            return {
+                "ok": False,
+                "compliance_blocked": True,
+                "issues": report.to_dict()["issues"],
+                "errmsg": "改品前合规质检未通过，请按 issues[].suggestion 修改后重试",
+            }
+
+        listing_val = int(args.get("listing", 1))
+        res = await adapter.update_product(pid, patch, listing=listing_val)
+        if res.get("ok"):
+            warns = [i.to_dict() for i in report.issues if i.severity == "WARN"]
+            if warns:
+                res["compliance_warnings"] = warns
+            if rag is not None:
+                detail = await adapter.get_product_detail(pid, data_type=3)
+                if detail:
+                    res["rag_sync"] = await sync_product_to_rag(rag, detail)
+        return res
+
+    async def handle_staff_auditfree_update_product(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
+        pid = str(args.get("product_id") or "").strip()
+        patch: dict[str, Any] = {}
+        for key in ("weight_g", "express_template_id", "after_sale_address_id", "seven_day_return", "deliver_method", "hide_in_window"):
+            if args.get(key) is not None:
+                patch[key] = args[key]
+        if args.get("skus_patch_json") is not None:
+            try:
+                skus_parsed = json.loads(str(args["skus_patch_json"]) or "[]")
+            except Exception as exc:
+                return {"ok": False, "errmsg": f"skus_patch_json 不是合法 JSON：{exc}"}
+            if not isinstance(skus_parsed, list):
+                return {"ok": False, "errmsg": "skus_patch_json 必须是 JSON 数组"}
+            patch["skus_patch"] = skus_parsed
+        res = await adapter.update_product_auditfree(pid, patch)
+        if res.get("ok") and rag is not None:
+            detail = await adapter.get_product_detail(pid, data_type=3)
+            if detail:
+                res["rag_sync"] = await sync_product_to_rag(rag, detail)
+        return res
+
+    async def handle_staff_cancel_product_audit(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
+        pid = str(args.get("product_id") or "").strip()
+        return await adapter.cancel_product_audit(pid)
+
+    async def handle_staff_delete_product(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
+        if not bool(args.get("confirm_delete", False)):
+            return {
+                "ok": False,
+                "errmsg": "删除商品不可恢复，请确认管理员已明确要求删除并将 confirm_delete 设为 true",
+            }
+        pid = str(args.get("product_id") or "").strip()
+        res = await adapter.delete_product(pid)
+        if res.get("ok") and rag is not None:
+            res["rag_sync"] = await remove_product_from_rag(rag, pid)
+        return res
+
+    async def handle_staff_update_stock(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
+        pid = str(args.get("product_id") or "").strip()
+        sid = str(args.get("sku_id") or "").strip()
+        mode = str(args.get("mode") or "set").strip().lower()
+        diff_map = {"add": 1, "sub": 2, "set": 3}
+        if mode not in diff_map:
+            return {"ok": False, "errmsg": "mode 仅支持 add / sub / set"}
+        num = int(args.get("num", 0))
+        res = await adapter.update_product_stock(pid, sid, diff_map[mode], num)
+        if res.get("ok") and rag is not None:
+            detail = await adapter.get_product_detail(pid, data_type=3)
+            if detail:
+                res["rag_sync"] = await sync_product_to_rag(rag, detail)
+        return res
+
+    async def handle_staff_get_stock_flow(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
+        pid = str(args.get("product_id") or "").strip()
+        sid = str(args.get("sku_id") or "").strip()
+        days = int(args.get("days", 7) or 7)
+        page_size = int(args.get("page_size", 20) or 20)
+        return await adapter.get_product_stock_flow(pid, sid, days=days, page_size=page_size)
 
     registry.register(
         ToolSpec(
@@ -351,7 +617,7 @@ def register_inventory_tools(registry: ToolRegistry, adapter: ChannelAdapter) ->
     registry.register(
         ToolSpec(
             name="staff_create_product",
-            description="[商家专属] 新建并发布商品（自动补齐默认运费模板、默认售后地址与无品牌ID；主图留空自动使用暂存图；默认 listing=1 立即提审上架）。",
+            description="[商家专属] 新建并发布商品（自动合规质检、补齐默认运费模板/售后地址/无品牌ID，自动同步客服知识库；主图留空自动使用暂存图；默认 listing=1 立即提审上架）。",
             domain=ToolDomain.INVENTORY,
             permission=PermissionLevel.L2_WRITE_AUTO,
             args_schema=StaffCreateProductArgs,
@@ -360,7 +626,120 @@ def register_inventory_tools(registry: ToolRegistry, adapter: ChannelAdapter) ->
             idempotent=True,
             enabled=True,
             timeout_s=20.0,
+            max_arg_str_len=6000,
             tags=("inventory", "write", "staff_only", "merchant_ops"),
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="staff_check_product_compliance",
+            description="[商家专属] 发品/改品前广告法与微信小店违禁词合规预检（纯规则秒级检测，不写库）。",
+            domain=ToolDomain.INVENTORY,
+            permission=PermissionLevel.L0_READ_PUBLIC,
+            args_schema=StaffComplianceCheckArgs,
+            handler=handle_staff_check_compliance,
+            allowed_roles=("staff", "admin"),
+            enabled=True,
+            max_arg_str_len=6000,
+            tags=("inventory", "staff_only", "merchant_ops"),
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="staff_update_product",
+            description="[商家专属] 全量深合并修改商品（支持修改标题/短标题/详情/属性/SKU/运费/售后地址，自动保留未改动SKU与必填属性，自动合规质检并同步RAG）。",
+            domain=ToolDomain.INVENTORY,
+            permission=PermissionLevel.L2_WRITE_AUTO,
+            args_schema=StaffUpdateProductArgs,
+            handler=handle_staff_update_product,
+            allowed_roles=("staff", "admin"),
+            idempotent=True,
+            enabled=True,
+            timeout_s=25.0,
+            max_arg_str_len=6000,
+            tags=("inventory", "write", "staff_only", "merchant_ops"),
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="staff_auditfree_update_product",
+            description="[商家专属] 在售商品免审即时更新（改价/改库存/换运费模板/换售后地址/改七天无理由立即生效，无需审核）。",
+            domain=ToolDomain.INVENTORY,
+            permission=PermissionLevel.L2_WRITE_AUTO,
+            args_schema=StaffAuditfreeUpdateArgs,
+            handler=handle_staff_auditfree_update_product,
+            allowed_roles=("staff", "admin"),
+            idempotent=True,
+            enabled=True,
+            timeout_s=20.0,
+            max_arg_str_len=6000,
+            tags=("inventory", "write", "staff_only", "merchant_ops"),
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="staff_cancel_product_audit",
+            description="[商家专属] 撤回处于审核中（edit_status=2）的商品审核申请。",
+            domain=ToolDomain.INVENTORY,
+            permission=PermissionLevel.L2_WRITE_AUTO,
+            args_schema=StaffProductIdArgs,
+            handler=handle_staff_cancel_product_audit,
+            allowed_roles=("staff", "admin"),
+            idempotent=True,
+            enabled=True,
+            timeout_s=15.0,
+            tags=("inventory", "write", "staff_only", "merchant_ops"),
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="staff_delete_product",
+            description="[商家专属] 永久删除商品（高危不可恢复，需管理员明确指示删除且传 confirm_delete=true）。",
+            domain=ToolDomain.INVENTORY,
+            permission=PermissionLevel.L2_WRITE_AUTO,
+            args_schema=StaffDeleteProductArgs,
+            handler=handle_staff_delete_product,
+            allowed_roles=("staff", "admin"),
+            idempotent=True,
+            enabled=True,
+            timeout_s=15.0,
+            tags=("inventory", "write", "staff_only", "merchant_ops"),
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="staff_update_stock",
+            description="[商家专属] 实时增减或设置指定 SKU 库存（单 SKU 商品可省略 sku_id 自动识别，自动同步客服知识库）。",
+            domain=ToolDomain.INVENTORY,
+            permission=PermissionLevel.L2_WRITE_AUTO,
+            args_schema=StaffUpdateStockArgs,
+            handler=handle_staff_update_stock,
+            allowed_roles=("staff", "admin"),
+            idempotent=True,
+            enabled=True,
+            timeout_s=15.0,
+            tags=("inventory", "write", "staff_only", "merchant_ops"),
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="staff_get_stock_flow",
+            description="[商家专属] 查询指定 SKU 的库存变动流水记录（支持回溯 1~180 天，含下单扣除/取消释放/手工改库）。",
+            domain=ToolDomain.INVENTORY,
+            permission=PermissionLevel.L0_READ_PUBLIC,
+            args_schema=StaffStockFlowArgs,
+            handler=handle_staff_get_stock_flow,
+            allowed_roles=("staff", "admin"),
+            enabled=True,
+            timeout_s=15.0,
+            tags=("inventory", "staff_only", "merchant_ops"),
         )
     )
 
@@ -376,21 +755,5 @@ def register_inventory_tools(registry: ToolRegistry, adapter: ChannelAdapter) ->
             enabled=True,
             extension_slot=True,
             tags=("inventory", "staff_only", "extension", "merchant_ops"),
-        )
-    )
-
-    registry.register(
-        ToolSpec(
-            name="adjust_sku_stock",
-            description="[商家管理扩展位] 调整指定 SKU 库存（高危写操作，仅限 staff/admin 且强制 HITL 审批）。",
-            domain=ToolDomain.INVENTORY,
-            permission=PermissionLevel.L3_WRITE_HITL,
-            args_schema=AdjustStockExtensionArgs,
-            handler=handle_adjust_stock_stub,
-            allowed_roles=("staff", "admin"),
-            idempotent=True,
-            enabled=False,
-            extension_slot=True,
-            tags=("inventory", "write", "staff_only", "extension"),
         )
     )

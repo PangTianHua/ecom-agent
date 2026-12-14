@@ -14,6 +14,8 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from src.agent import ALLOWED_MEMORY_SLOTS, CardPayload, LangGraphEcomAgent
+from src.agent.compliance import ProductComplianceChecker
+from src.agent.product_kb_sync import remove_product_from_rag, sync_product_to_rag
 from src.agent.sandbox import redact_pii_obj, redact_pii_text
 from src.channels.base import ChannelAdapter
 from src.channels.mock_shop import MockShopAdapter
@@ -144,7 +146,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="微信小店智能客服 Agent (LangGraph v1.x)",
-    version="0.7.0",
+    version="0.8.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.enable_api_docs else None,
     redoc_url="/redoc" if settings.enable_api_docs else None,
@@ -479,7 +481,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "0.7.0",
+        "version": "0.8.0",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,
@@ -528,6 +530,16 @@ async def wechat_verify(
             raise HTTPException(status_code=403, detail="Invalid WeChat URL signature")
     storage.add_event("webhook_verify_ok", "wechat", {"echostr": echostr, "timestamp": timestamp})
     return echostr
+
+
+PROACTIVE_OPS_EVENTS = frozenset(
+    {
+        "product_spu_audit",
+        "product_spu_listing",
+        "channels_ec_complaint_update",
+        "channels_ec_aftersale_update",
+    }
+)
 
 
 @app.post("/webhook/wechat", response_class=PlainTextResponse)
@@ -597,6 +609,10 @@ async def wechat_callback(
     if event_name == "commkf_send_msg_to_kf":
         event_detail["raw_preview"] = json.dumps(payload, ensure_ascii=False)[:600]
     storage.add_event("webhook_received", client_ip, event_detail)
+
+    if event_name in PROACTIVE_OPS_EVENTS:
+        asyncio.create_task(orchestrator.handle_wechat_ops_event(event_name, payload))
+        return "success"
 
     is_kf_event = event_name in ("commkf_send_msg_to_kf", "text", "kf_msg_or_event") or bool(text) or card is not None
     if is_kf_event and buyer_id and text:
@@ -1181,6 +1197,30 @@ class StaffProductCreateRequest(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
+class StaffComplianceCheckRequest(BaseModel):
+    title: str = Field(default="", max_length=200)
+    short_title: str = Field(default="", max_length=100)
+    desc_text: str = Field(default="", max_length=5000)
+    aftersale_desc: str = Field(default="", max_length=1000)
+    attrs: dict[str, Any] | list[dict[str, Any]] | None = None
+    skus: list[dict[str, Any]] | None = None
+
+
+class StaffProductUpdateRequest(BaseModel):
+    patch: dict[str, Any] = Field(default_factory=dict)
+    listing: int = Field(default=1, ge=0, le=1)
+
+
+class StaffProductAuditfreeRequest(BaseModel):
+    patch: dict[str, Any] = Field(default_factory=dict)
+
+
+class StaffProductStockRequest(BaseModel):
+    sku_id: str = Field(default="", max_length=64)
+    mode: str = Field(default="set", max_length=16)  # set | add | sub
+    num: int = Field(ge=0, le=10000000)
+
+
 @app.get("/api/staff/products", dependencies=[Depends(require_admin_access)])
 async def staff_list_all_products(status: str = Query(default="all")) -> dict[str, Any]:
     raw = (status or "all").strip().lower()
@@ -1208,6 +1248,9 @@ async def staff_list_product_api(product_id: str) -> dict[str, Any]:
     storage.add_event("staff_product_listing", "web_admin", {"product_id": product_id, "ok": res.get("ok"), "res": res})
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "上架失败"))
+    detail = await adapter.get_product_detail(product_id, data_type=3)
+    if detail:
+        res["rag_sync"] = await sync_product_to_rag(rag, detail)
     return res
 
 
@@ -1217,6 +1260,7 @@ async def staff_delist_product_api(product_id: str) -> dict[str, Any]:
     storage.add_event("staff_product_delisting", "web_admin", {"product_id": product_id, "ok": res.get("ok"), "res": res})
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "下架失败"))
+    res["rag_sync"] = await remove_product_from_rag(rag, product_id)
     return res
 
 
@@ -1249,10 +1293,131 @@ async def staff_clear_staged_images_api(staff_id: str = Query(default="web_admin
 
 @app.post("/api/staff/products/create", dependencies=[Depends(require_admin_access)])
 async def staff_create_product_api(req: StaffProductCreateRequest) -> dict[str, Any]:
-    res = await adapter.create_product(req.payload)
-    storage.add_event("staff_product_created", "web_admin", {"ok": res.get("ok"), "product_id": res.get("product_id", ""), "title": req.payload.get("title", "")})
+    p = req.payload or {}
+    report = ProductComplianceChecker.check_product(
+        title=str(p.get("title") or ""),
+        short_title=str(p.get("short_title") or ""),
+        desc_text=str((p.get("desc_info") or {}).get("desc") or p.get("desc_text") or ""),
+        aftersale_desc=str(p.get("aftersale_desc") or ""),
+        attrs=p.get("attrs"),
+        skus=p.get("skus") if isinstance(p.get("skus"), list) else None,
+        require_title=True,
+    )
+    if report.blocked:
+        raise HTTPException(
+            status_code=400,
+            detail={"errmsg": "发品前合规质检未通过", "issues": report.to_dict()["issues"]},
+        )
+    res = await adapter.create_product(p)
+    storage.add_event("staff_product_created", "web_admin", {"ok": res.get("ok"), "product_id": res.get("product_id", ""), "title": p.get("title", "")})
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "新建商品失败"))
+    pid = str(res.get("product_id") or "")
+    if pid and int(p.get("listing", 1)) == 1:
+        detail = await adapter.get_product_detail(pid, data_type=3)
+        if detail:
+            res["rag_sync"] = await sync_product_to_rag(rag, detail)
+    return res
+
+
+@app.post("/api/staff/products/compliance-check", dependencies=[Depends(require_admin_access)])
+async def staff_compliance_check_api(req: StaffComplianceCheckRequest) -> dict[str, Any]:
+    report = ProductComplianceChecker.check_product(
+        title=req.title,
+        short_title=req.short_title,
+        desc_text=req.desc_text,
+        aftersale_desc=req.aftersale_desc,
+        attrs=req.attrs,
+        skus=req.skus,
+        require_title=False,
+    )
+    return {"status": "ok", **report.to_dict()}
+
+
+@app.post("/api/staff/products/{product_id}/update", dependencies=[Depends(require_admin_access)])
+async def staff_update_product_api(product_id: str, req: StaffProductUpdateRequest) -> dict[str, Any]:
+    p = req.patch or {}
+    report = ProductComplianceChecker.check_product(
+        title=str(p.get("title") or ""),
+        short_title=str(p.get("short_title") or ""),
+        desc_text=str(p.get("desc_text") or ""),
+        aftersale_desc=str(p.get("aftersale_desc") or ""),
+        attrs=p.get("attrs"),
+        skus=p.get("skus_patch") if isinstance(p.get("skus_patch"), list) else None,
+        require_title=False,
+    )
+    if report.blocked:
+        raise HTTPException(
+            status_code=400,
+            detail={"errmsg": "改品前合规质检未通过", "issues": report.to_dict()["issues"]},
+        )
+    res = await adapter.update_product(product_id, p, listing=req.listing)
+    storage.add_event("staff_product_updated", "web_admin", {"product_id": product_id, "ok": res.get("ok"), "listing": req.listing})
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "更新商品失败"))
+    detail = await adapter.get_product_detail(product_id, data_type=3)
+    if detail:
+        res["rag_sync"] = await sync_product_to_rag(rag, detail)
+    return res
+
+
+@app.post("/api/staff/products/{product_id}/auditfree", dependencies=[Depends(require_admin_access)])
+async def staff_auditfree_product_api(product_id: str, req: StaffProductAuditfreeRequest) -> dict[str, Any]:
+    res = await adapter.update_product_auditfree(product_id, req.patch)
+    storage.add_event("staff_product_auditfree", "web_admin", {"product_id": product_id, "ok": res.get("ok")})
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "免审更新失败"))
+    detail = await adapter.get_product_detail(product_id, data_type=3)
+    if detail:
+        res["rag_sync"] = await sync_product_to_rag(rag, detail)
+    return res
+
+
+@app.post("/api/staff/products/{product_id}/audit/cancel", dependencies=[Depends(require_admin_access)])
+async def staff_cancel_product_audit_api(product_id: str) -> dict[str, Any]:
+    res = await adapter.cancel_product_audit(product_id)
+    storage.add_event("staff_product_audit_cancelled", "web_admin", {"product_id": product_id, "ok": res.get("ok")})
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "撤回审核失败"))
+    return res
+
+
+@app.delete("/api/staff/products/{product_id}", dependencies=[Depends(require_admin_access)])
+async def staff_delete_product_api(product_id: str) -> dict[str, Any]:
+    res = await adapter.delete_product(product_id)
+    storage.add_event("staff_product_deleted", "web_admin", {"product_id": product_id, "ok": res.get("ok")})
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "删除商品失败"))
+    res["rag_sync"] = await remove_product_from_rag(rag, product_id)
+    return res
+
+
+@app.post("/api/staff/products/{product_id}/stock", dependencies=[Depends(require_admin_access)])
+async def staff_update_product_stock_api(product_id: str, req: StaffProductStockRequest) -> dict[str, Any]:
+    diff_map = {"add": 1, "sub": 2, "set": 3}
+    mode = req.mode.strip().lower()
+    if mode not in diff_map:
+        raise HTTPException(status_code=400, detail="mode 仅支持 add / sub / set")
+    res = await adapter.update_product_stock(product_id, req.sku_id, diff_map[mode], req.num)
+    storage.add_event("staff_product_stock_updated", "web_admin", {"product_id": product_id, "mode": mode, "num": req.num, "ok": res.get("ok")})
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "修改库存失败"))
+    detail = await adapter.get_product_detail(product_id, data_type=3)
+    if detail:
+        res["rag_sync"] = await sync_product_to_rag(rag, detail)
+    return res
+
+
+@app.get("/api/staff/products/{product_id}/stock-flow", dependencies=[Depends(require_admin_access)])
+async def staff_get_product_stock_flow_api(
+    product_id: str,
+    sku_id: str = Query(default=""),
+    days: int = Query(default=7, ge=1, le=180),
+    page_size: int = Query(default=20, ge=1, le=50),
+) -> dict[str, Any]:
+    res = await adapter.get_product_stock_flow(product_id, sku_id, days=days, page_size=page_size)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "查询库存流水失败"))
     return res
 
 
