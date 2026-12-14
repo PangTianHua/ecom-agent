@@ -174,6 +174,24 @@ class StaffNotifier:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def notify_ops_event(
+        self,
+        *,
+        kind: str = "ops_info",
+        title: str,
+        body: str,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """推送微信小店主动运营事件（商品审核结果、平台异常下架、纠纷投诉、待处理售后）"""
+        sound = "/System/Library/Sounds/Glass.aiff" if kind == "ops_alert" else "/System/Library/Sounds/Ping.aiff"
+        await self._dispatch(
+            kind=kind,
+            title=title,
+            body=body,
+            sound_file=sound,
+            extra=extra or {},
+        )
+
     async def send_test_notification(self) -> dict[str, Any]:
         """在工作台一键发送测试提醒（同时验证本机提示音、Webhook 与飞书自研应用私聊卡片）"""
         title = "微信小店客服 · 提醒通道测试"
@@ -226,6 +244,24 @@ class StaffNotifier:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def notify_ops_event(
+        self,
+        *,
+        kind: str = "ops_info",
+        title: str,
+        body: str,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """推送微信小店主动运营事件（商品审核结果、平台异常下架、纠纷投诉、待处理售后）"""
+        sound = "/System/Library/Sounds/Glass.aiff" if kind == "ops_alert" else "/System/Library/Sounds/Ping.aiff"
+        await self._dispatch(
+            kind=kind,
+            title=title,
+            body=body,
+            sound_file=sound,
+            extra=extra or {},
+        )
+
     async def _send_macos_alert(self, title: str, body: str, sound_file: str) -> None:
         """非阻塞触发 macOS 系统提示音与右上角横幅（任何环境异常静默吞掉，绝不影响主流程）"""
         try:
@@ -270,8 +306,22 @@ class StaffNotifier:
         extra: dict[str, Any],
     ) -> tuple[str, dict[str, Any]]:
         """按目标平台自动组装最佳富文本/卡片协议（返回 ('json'|'form', payload)）"""
-        emoji = "💰" if kind == "approval" else ("🙋" if kind == "handoff" else "🔔")
-        header_template = "red" if kind == "approval" else ("orange" if kind == "handoff" else "blue")
+        emoji_map = {
+            "approval": "💰",
+            "ops_alert": "🚨",
+            "handoff": "🙋",
+            "ops_ok": "✅",
+            "ops_info": "📢",
+        }
+        template_map = {
+            "approval": "red",
+            "ops_alert": "red",
+            "handoff": "orange",
+            "ops_ok": "green",
+            "ops_info": "blue",
+        }
+        emoji = emoji_map.get(kind, "🔔")
+        header_template = template_map.get(kind, "blue")
         md_lines = [f"**{emoji} {title}**", "", body]
         if extra.get("amount"):
             md_lines.append(f"- 涉及金额：¥{float(extra['amount']):.2f}")

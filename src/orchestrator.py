@@ -5,7 +5,9 @@ import uuid
 from typing import Any
 
 from src.agent import BuyerRuntimeContext, CardPayload, LangGraphEcomAgent
+from src.agent.compliance import ProductComplianceChecker
 from src.agent.memory import extract_booking_fields
+from src.agent.product_kb_sync import remove_product_from_rag, sync_product_to_rag
 from src.channels.base import ChannelAdapter
 from src.notifier import StaffNotifier
 from src.storage import (
@@ -75,6 +77,7 @@ class SessionOrchestrator:
         self.debounce_seconds = debounce_seconds
 
         self._seen_msg_ids: dict[str, float] = {}
+        self._seen_ops_events: dict[str, float] = {}
         self._pending_texts: dict[str, list[str]] = {}
         self._pending_cards: dict[str, CardPayload] = {}
         self._debounce_tasks: dict[str, asyncio.Task[None]] = {}
@@ -919,3 +922,220 @@ class SessionOrchestrator:
                 "staged_images": self.get_staff_staged_images(sid),
                 "created_cleared_stage": created_ok,
             }
+
+    # ---- 微信小店主动运营事件中心（审核结果、异常下架、纠纷投诉、待处理售后）----
+
+    _COMPLAINT_STATUS_MAP: dict[int, str] = {
+        100: "待商家处理纠纷",
+        101: "待平台客服处理",
+        102: "已取消客服介入",
+        103: "平台客服处理中",
+        104: "待用户补充凭证",
+        105: "用户已补充凭证",
+        106: "待商家补充凭证",
+        107: "商家已补充凭证",
+        108: "待双方补充凭证",
+        109: "双方补充凭证超时",
+        110: "待商家确认",
+        111: "商家申诉中",
+        112: "调解完成",
+        113: "客服核实中",
+        114: "重新退款中",
+        115: "退款核实完成",
+        116: "调解关闭",
+        305: "用户补充凭证超时",
+        307: "商家补充凭证超时",
+    }
+
+    _AFTERSALE_ACTION_STATUS_MAP: dict[str, str] = {
+        "MERCHANT_PROCESSING": "待商家审核售后申请",
+        "MERCHANT_WAIT_RECEIPT": "买家已退货寄出，待商家确认收货",
+        "MERCHANT_OVERDUE_REFUND": "商家审核超时，请立即处理",
+        "WAIT_PACKAGE_INTERCEPT": "待商家拦截快递包裹",
+    }
+
+    _LISTING_ALERT_STATUS_MAP: dict[int, str] = {
+        13: "系统违规下架",
+        14: "保证金不足下架",
+        15: "品牌过期下架",
+        20: "商品封禁下架",
+    }
+
+    def _is_duplicate_ops_event(self, dedup_key: str) -> bool:
+        now = time.time()
+        if len(self._seen_ops_events) > 500:
+            expired = [k for k, ts in self._seen_ops_events.items() if now - ts > self.DEDUP_TTL_SECONDS]
+            for k in expired:
+                self._seen_ops_events.pop(k, None)
+        ts = self._seen_ops_events.get(dedup_key)
+        if ts is not None and now - ts <= self.DEDUP_TTL_SECONDS:
+            return True
+        self._seen_ops_events[dedup_key] = now
+        return False
+
+    async def handle_wechat_ops_event(self, event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """处理微信小店主动回调的运营事件（去重防重放、刷新缓存、同步RAG、推飞书预警卡片）"""
+        create_time = str(payload.get("CreateTime") or payload.get("create_time") or "")
+
+        if event_name == "product_spu_audit":
+            info = payload.get("ProductSpuAudit") if isinstance(payload.get("ProductSpuAudit"), dict) else payload
+            pid = str(info.get("product_id") or "").strip()
+            status = int(info.get("status", 0) or 0)
+            dedup_key = f"audit:{pid}:{status}:{create_time}"
+            if self._is_duplicate_ops_event(dedup_key):
+                return {"handled": False, "duplicate": True, "event": event_name}
+
+            if hasattr(self.adapter, "_invalidate_product_caches"):
+                self.adapter._invalidate_product_caches(pid or None)
+
+            reason = str(info.get("reason") or "").strip()
+            audit_info = str(info.get("audit_info") or "").strip()
+            if status == 3:
+                detail = await self.adapter.get_product_detail(pid, data_type=3) if pid else {}
+                rag_res = await sync_product_to_rag(self.agent.rag, detail) if detail else {"synced": False}
+                name = str((detail or {}).get("name") or pid)
+                self.storage.add_event("wechat_product_audit_passed", pid or "wechat", {"product_id": pid, "name": name, "rag_sync": rag_res})
+                await self.notifier.notify_ops_event(
+                    kind="ops_ok",
+                    title=f"商品审核通过 · {name}",
+                    body=f"**商品ID**：`{pid}`\n**状态**：审核通过（已同步客服知识库）",
+                    extra={"product_id": pid},
+                )
+                return {"handled": True, "event": event_name, "status": status, "product_id": pid}
+
+            if status == 2:
+                reason_text = reason or audit_info[:180] or "未提供具体驳回原因"
+                fix_hint = ProductComplianceChecker.suggest_audit_reject_fix(reason_text)
+                self.storage.add_event("wechat_product_audit_rejected", pid or "wechat", {"product_id": pid, "reason": reason_text})
+                await self.notifier.notify_ops_event(
+                    kind="ops_alert",
+                    title=f"商品审核被驳回 · {pid}",
+                    body=(
+                        f"**商品ID**：`{pid}`\n"
+                        f"**驳回原因**：{reason_text}\n"
+                        f"**整改建议**：{fix_hint}\n\n"
+                        f"💡 可直接回复：`修改商品 {pid} ...` 让运营助手自动改稿提审"
+                    ),
+                    extra={"product_id": pid},
+                )
+                return {"handled": True, "event": event_name, "status": status, "product_id": pid}
+
+            if status == 4:
+                self.storage.add_event("wechat_product_audit_cancelled", pid or "wechat", {"product_id": pid})
+                await self.notifier.notify_ops_event(
+                    kind="ops_info",
+                    title=f"商品审核已撤回 · {pid}",
+                    body=f"**商品ID**：`{pid}` 已撤回审核，恢复为草稿编辑态。",
+                    extra={"product_id": pid},
+                )
+                return {"handled": True, "event": event_name, "status": status, "product_id": pid}
+            return {"handled": True, "event": event_name, "status": status, "product_id": pid}
+
+        if event_name == "product_spu_listing":
+            info = payload.get("ProductSpuListing") if isinstance(payload.get("ProductSpuListing"), dict) else payload
+            pid = str(info.get("product_id") or "").strip()
+            status = int(info.get("status", 0) or 0)
+            dedup_key = f"listing:{pid}:{status}:{create_time}"
+            if self._is_duplicate_ops_event(dedup_key):
+                return {"handled": False, "duplicate": True, "event": event_name}
+
+            if hasattr(self.adapter, "_invalidate_product_caches"):
+                self.adapter._invalidate_product_caches(pid or None)
+
+            reason = str(info.get("reason") or "").strip()
+            if status in self._LISTING_ALERT_STATUS_MAP:
+                status_label = self._LISTING_ALERT_STATUS_MAP[status]
+                await remove_product_from_rag(self.agent.rag, pid)
+                self.storage.add_event(
+                    "wechat_product_platform_delisted",
+                    pid or "wechat",
+                    {"product_id": pid, "status": status, "status_label": status_label, "reason": reason},
+                )
+                await self.notifier.notify_ops_event(
+                    kind="ops_alert",
+                    title=f"商品异常下架预警 · {pid}",
+                    body=(
+                        f"**商品ID**：`{pid}`\n"
+                        f"**下架类型**：{status_label}（status={status}）\n"
+                        f"**平台原因**：{reason or '请登录微信小店后台查看详情'}\n"
+                        "已自动从客服知识库下线该商品，避免买家误购。"
+                    ),
+                    extra={"product_id": pid, "status": status},
+                )
+                return {"handled": True, "event": event_name, "status": status, "product_id": pid}
+
+            if status == 5:
+                detail = await self.adapter.get_product_detail(pid, data_type=3) if pid else {}
+                if detail:
+                    await sync_product_to_rag(self.agent.rag, detail)
+                self.storage.add_event("wechat_product_listed", pid or "wechat", {"product_id": pid})
+                return {"handled": True, "event": event_name, "status": status, "product_id": pid}
+
+            if status == 11:
+                await remove_product_from_rag(self.agent.rag, pid)
+                self.storage.add_event("wechat_product_delisted", pid or "wechat", {"product_id": pid})
+                return {"handled": True, "event": event_name, "status": status, "product_id": pid}
+            return {"handled": True, "event": event_name, "status": status, "product_id": pid}
+
+        if event_name == "channels_ec_complaint_update":
+            info = payload.get("finder_shop_complaint") if isinstance(payload.get("finder_shop_complaint"), dict) else payload
+            cid = str(info.get("complaint_id") or "").strip()
+            c_status = int(info.get("complaint_status", 0) or 0)
+            oid = str(info.get("order_id") or "").strip()
+            as_id = str(info.get("after_sale_order_id") or "").strip()
+            dedup_key = f"complaint:{cid}:{c_status}:{create_time}"
+            if self._is_duplicate_ops_event(dedup_key):
+                return {"handled": False, "duplicate": True, "event": event_name}
+
+            status_text = self._COMPLAINT_STATUS_MAP.get(c_status, f"纠纷状态({c_status})")
+            self.storage.add_event(
+                "wechat_complaint_update",
+                oid or cid or "wechat",
+                {"complaint_id": cid, "complaint_status": c_status, "status_text": status_text, "order_id": oid, "after_sale_order_id": as_id},
+            )
+            kind = "ops_info" if c_status in (112, 116) else "ops_alert"
+            await self.notifier.notify_ops_event(
+                kind=kind,
+                title=f"微信小店纠纷通知 · {status_text}",
+                body=(
+                    f"**纠纷单号**：`{cid or '未知'}`\n"
+                    f"**当前状态**：{status_text}（{c_status}）\n"
+                    f"**关联订单**：`{oid or '无'}`" + (f" ｜ **售后单**：`{as_id}`" if as_id else "")
+                ),
+                extra={"complaint_id": cid, "order_id": oid},
+            )
+            return {"handled": True, "event": event_name, "complaint_id": cid, "complaint_status": c_status}
+
+        if event_name == "channels_ec_aftersale_update":
+            info = (
+                payload.get("finder_shop_aftersale_status_update")
+                if isinstance(payload.get("finder_shop_aftersale_status_update"), dict)
+                else payload
+            )
+            as_id = str(info.get("after_sale_order_id") or "").strip()
+            oid = str(info.get("order_id") or "").strip()
+            status = str(info.get("status") or "").strip()
+            dedup_key = f"aftersale:{as_id}:{status}:{create_time}"
+            if self._is_duplicate_ops_event(dedup_key):
+                return {"handled": False, "duplicate": True, "event": event_name}
+
+            self.storage.add_event(
+                "wechat_aftersale_update",
+                oid or as_id or "wechat",
+                {"after_sale_order_id": as_id, "order_id": oid, "status": status},
+            )
+            if status in self._AFTERSALE_ACTION_STATUS_MAP:
+                status_text = self._AFTERSALE_ACTION_STATUS_MAP[status]
+                await self.notifier.notify_ops_event(
+                    kind="ops_alert",
+                    title=f"售后待处理提醒 · {status_text}",
+                    body=(
+                        f"**售后单号**：`{as_id or '未知'}`\n"
+                        f"**关联订单**：`{oid or '无'}`\n"
+                        f"**状态说明**：{status_text}（`{status}`）"
+                    ),
+                    extra={"after_sale_order_id": as_id, "order_id": oid},
+                )
+            return {"handled": True, "event": event_name, "after_sale_order_id": as_id, "status": status}
+
+        return {"handled": False, "event": event_name}

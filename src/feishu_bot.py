@@ -210,24 +210,26 @@ class FeishuAppBot:
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         extra = extra or {}
-        emoji = (
-            "💰"
-            if kind == "approval"
-            else (
-                "🙋"
-                if kind == "handoff"
-                else ("💬" if kind == "buyer_msg" else ("✅" if kind == "bind" else "🔔"))
-            )
-        )
-        template = (
-            "red"
-            if kind == "approval"
-            else (
-                "orange"
-                if kind == "handoff"
-                else ("turquoise" if kind == "buyer_msg" else ("green" if kind == "bind" else "blue"))
-            )
-        )
+        emoji_map = {
+            "approval": "💰",
+            "handoff": "🙋",
+            "buyer_msg": "💬",
+            "bind": "✅",
+            "ops_ok": "✅",
+            "ops_alert": "🚨",
+            "ops_info": "📢",
+        }
+        template_map = {
+            "approval": "red",
+            "ops_alert": "red",
+            "handoff": "orange",
+            "buyer_msg": "turquoise",
+            "bind": "green",
+            "ops_ok": "green",
+            "ops_info": "blue",
+        }
+        emoji = emoji_map.get(kind, "🔔")
+        template = template_map.get(kind, "blue")
         lines = [body]
         if extra.get("amount"):
             lines.append(f"**涉及金额**：¥{float(extra['amount']):.2f}")

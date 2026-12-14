@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import struct
 import time
 import uuid
@@ -83,6 +84,7 @@ class WeChatShopAdapter(ChannelAdapter):
     PRODUCT_ERROR_HINTS: dict[int, str] = {
         48001: "当前自研应用缺少该接口权限，请在微信小店后台「服务市场-经营工具-自研」检查接口权限",
         10020038: "商品缺少有效 SKU 信息（需至少 1 个 SKU，含售价与库存）",
+        10020044: "商品当前未处于审核中，无需撤回审核",
         10020047: "商品正在审核中，请等待审核完成后再操作",
         10020049: "商品草稿正在审核中，暂不可重复提交",
         10020050: "无权操作该商品或缺少商品管理写权限",
@@ -95,7 +97,27 @@ class WeChatShopAdapter(ChannelAdapter):
         10020070: "店铺类目保证金不足，请在微信小店后台补足保证金或更换低保证金类目",
         10020108: "该类目强制要求支持七天无理由退货（seven_day_return 需设为 1）",
         10020216: "缺少类目必填的销售属性（sku_attrs）",
+        10020217: "商品正在审核中，暂不允许直接修改库存，请待审核完成或撤回审核后再试",
+        10020289: "商品尚未上架过（仅草稿状态），不支持快速改库存接口，请先上架或通过修改商品更新库存",
     }
+
+    STOCK_FLOW_OP_MAP: dict[int, str] = {
+        0: "设置库存",
+        1: "设置库存",
+        2: "增加库存",
+        3: "减少库存",
+        4: "下单扣除",
+        5: "取消订单释放",
+        6: "分配库存",
+        7: "归还库存",
+        8: "售后换货扣除",
+        9: "售后换货取消释放",
+        10: "系统转移",
+    }
+
+    @classmethod
+    def _format_stock_flow_op(cls, op_type: int) -> str:
+        return cls.STOCK_FLOW_OP_MAP.get(int(op_type), f"操作({op_type})")
 
     def __init__(self, app_id: str, app_secret: str) -> None:
         self.app_id = app_id
@@ -807,6 +829,479 @@ class WeChatShopAdapter(ChannelAdapter):
                 if listing == 1
                 else f"商品草稿「{body['title']}」已创建（product_id={pid}）"
             ),
+        }
+
+    async def _resolve_sku_id(self, product_id: str, sku_id: str = "") -> tuple[str, list[dict[str, Any]], str]:
+        """若未传 sku_id 且商品仅 1 个 SKU，自动补全；多 SKU 时返回错误提示"""
+        pid = str(product_id).strip()
+        sid = str(sku_id or "").strip()
+        if sid:
+            return sid, [], ""
+        detail = await self.get_product_detail(pid, data_type=3)
+        if detail.get("ok") is False:
+            return "", [], str(detail.get("errmsg") or "查询商品失败")
+        if not detail:
+            return "", [], f"商品 {pid} 不存在"
+        skus = detail.get("skus") or []
+        if len(skus) == 1 and skus[0].get("sku_id"):
+            return str(skus[0]["sku_id"]), skus, ""
+        if not skus:
+            return "", [], f"商品 {pid} 暂无有效 SKU"
+        return "", skus, "该商品包含多个 SKU，请指定 sku_id"
+
+    async def update_product(self, product_id: str, patch: dict[str, Any], *, listing: int = 1) -> dict[str, Any]:
+        pid = str(product_id).strip()
+        if not pid:
+            return {"ok": False, "errcode": -1, "errmsg": "缺少 product_id"}
+        raw = await self._post_api_raw("/channels/ec/product/get", {"product_id": pid, "data_type": 3})
+        if raw.get("errcode", 0) != 0:
+            return {
+                "ok": False,
+                "errcode": raw.get("errcode"),
+                "errmsg": self._explain_product_error(int(raw.get("errcode") or 0), str(raw.get("errmsg") or "")),
+            }
+        edit_raw = raw.get("edit_product") or {}
+        if int(edit_raw.get("edit_status", 0) or 0) == 2:
+            return {
+                "ok": False,
+                "errcode": 10020047,
+                "errmsg": "商品正在审核中，请先调用撤回审核(staff_cancel_product_audit)或待审核结束后再修改",
+            }
+        base = copy.deepcopy(edit_raw or raw.get("product") or {})
+        if not base:
+            return {"ok": False, "errcode": 10020052, "errmsg": f"商品 {pid} 不存在"}
+
+        # 剔除只读响应字段，避免全量覆盖请求带入非法字段
+        for ro_key in ("status", "edit_status", "edit_time", "min_price", "create_time", "update_time"):
+            base.pop(ro_key, None)
+
+        p = dict(patch or {})
+        if p.get("title"):
+            base["title"] = str(p["title"]).strip()[:60]
+        if "short_title" in p and p["short_title"] is not None:
+            base["short_title"] = str(p["short_title"]).strip()[:20]
+        if "aftersale_desc" in p and p["aftersale_desc"] is not None:
+            base["aftersale_desc"] = str(p["aftersale_desc"]).strip()
+        if p.get("brand_id"):
+            base["brand_id"] = str(p["brand_id"]).strip()
+        if p.get("deliver_method") is not None:
+            base["deliver_method"] = int(p["deliver_method"])
+
+        if isinstance(p.get("head_imgs"), list) and len(p["head_imgs"]) >= 3:
+            dedup_h = []
+            for u in p["head_imgs"]:
+                su = str(u).strip()
+                if su and su not in dedup_h:
+                    dedup_h.append(su)
+            if len(dedup_h) >= 3:
+                base["head_imgs"] = dedup_h[:9]
+
+        desc_info = dict(base.get("desc_info") or {})
+        if p.get("desc_text") is not None:
+            desc_info["desc"] = str(p["desc_text"]).strip()
+        if isinstance(p.get("desc_imgs"), list) and p["desc_imgs"]:
+            desc_info["imgs"] = [str(u).strip() for u in p["desc_imgs"] if str(u).strip()][:20]
+        if not desc_info.get("imgs"):
+            desc_info["imgs"] = list(base.get("head_imgs") or [])[:3]
+        base["desc_info"] = desc_info
+
+        exp_info = dict(base.get("express_info") or {})
+        if p.get("express_template_id"):
+            exp_info["template_id"] = str(p["express_template_id"]).strip()
+        if p.get("weight_g") is not None:
+            exp_info["weight"] = int(p["weight_g"])
+        if exp_info:
+            base["express_info"] = exp_info
+
+        if p.get("after_sale_address_id"):
+            base["after_sale_info"] = {"after_sale_address_id": str(p["after_sale_address_id"]).strip()}
+
+        extra_svc = dict(base.get("extra_service") or {})
+        extra_svc.setdefault("seven_day_return", 1)
+        extra_svc.setdefault("freight_insurance", 0)
+        if p.get("seven_day_return") is not None:
+            extra_svc["seven_day_return"] = int(p["seven_day_return"])
+        base["extra_service"] = extra_svc
+
+        # 属性按 attr_key 增量深合并，绝不丢失已有必填属性
+        if p.get("attrs") is not None:
+            raw_attrs = p["attrs"]
+            if isinstance(raw_attrs, dict):
+                patch_pairs = [(str(k).strip(), str(v).strip()) for k, v in raw_attrs.items() if str(k).strip() and str(v).strip()]
+            else:
+                patch_pairs = [
+                    (str(a.get("attr_key") or "").strip(), str(a.get("attr_value") or "").strip())
+                    for a in (raw_attrs or [])
+                    if isinstance(a, dict) and a.get("attr_key") and a.get("attr_value")
+                ]
+            existing_attrs = list(base.get("attrs") or [])
+            idx_map = {str(a.get("attr_key") or ""): i for i, a in enumerate(existing_attrs) if isinstance(a, dict)}
+            for k, v in patch_pairs:
+                if k in idx_map:
+                    existing_attrs[idx_map[k]] = {"attr_key": k, "attr_value": v}
+                else:
+                    existing_attrs.append({"attr_key": k, "attr_value": v})
+            base["attrs"] = existing_attrs
+
+        # SKU 深合并：保留未改动的 sku_id，避免微信全量覆盖时误删已有 SKU
+        if p.get("replace_all_skus") and isinstance(p.get("skus"), list) and p["skus"]:
+            base["skus"] = p["skus"]
+        elif isinstance(p.get("skus_patch"), list) and p["skus_patch"]:
+            cur_skus = list(base.get("skus") or [])
+            for sp in p["skus_patch"]:
+                if not isinstance(sp, dict):
+                    continue
+                target_sid = str(sp.get("sku_id") or "").strip()
+                target_spec = str(sp.get("spec_value") or sp.get("spec") or "").strip()
+                matched_idx = None
+                for idx, cs in enumerate(cur_skus):
+                    if target_sid and str(cs.get("sku_id") or "") == target_sid:
+                        matched_idx = idx
+                        break
+                    if target_spec and target_spec in self._format_sku_label(cs, idx):
+                        matched_idx = idx
+                        break
+                if matched_idx is None and len(cur_skus) == 1 and len(p["skus_patch"]) == 1 and not target_sid:
+                    matched_idx = 0
+                if matched_idx is not None:
+                    cs = dict(cur_skus[matched_idx])
+                    if sp.get("sale_price_yuan") is not None:
+                        cs["sale_price"] = int(round(float(sp["sale_price_yuan"]) * 100))
+                    elif sp.get("sale_price") is not None:
+                        cs["sale_price"] = int(sp["sale_price"])
+                    if sp.get("stock_num") is not None:
+                        cs["stock_num"] = int(sp["stock_num"])
+                    if sp.get("sku_code"):
+                        cs["sku_code"] = str(sp["sku_code"]).strip()[:100]
+                    if sp.get("status") is not None:
+                        cs["status"] = int(sp["status"])
+                    cur_skus[matched_idx] = cs
+                else:
+                    price_cents = (
+                        int(round(float(sp["sale_price_yuan"]) * 100))
+                        if sp.get("sale_price_yuan") is not None
+                        else int(sp.get("sale_price") or 0)
+                    )
+                    if price_cents > 0:
+                        new_sku = {
+                            "sale_price": price_cents,
+                            "stock_num": int(sp.get("stock_num", 0)),
+                            "thumb_img": str(sp.get("thumb_img") or (base.get("head_imgs") or [""])[0]),
+                            "sku_attrs": sp.get("sku_attrs") or [{"attr_key": str(sp.get("spec_name") or "规格"), "attr_value": target_spec or "新增规格"}],
+                        }
+                        if sp.get("sku_code"):
+                            new_sku["sku_code"] = str(sp["sku_code"]).strip()[:100]
+                        cur_skus.append(new_sku)
+            base["skus"] = cur_skus
+
+        base["product_id"] = pid
+        base["listing"] = int(listing)
+        res = await self._post_api_raw("/channels/ec/product/update", base)
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {
+                "ok": False,
+                "errcode": ec,
+                "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or "")),
+            }
+        self._invalidate_product_caches(pid)
+        data = res.get("data") or {}
+        return {
+            "ok": True,
+            "errcode": 0,
+            "product_id": str(data.get("product_id") or pid),
+            "update_time": str(data.get("update_time") or ""),
+            "listing": int(listing),
+            "title": str(base.get("title") or ""),
+            "message": f"商品「{base.get('title') or pid}」已更新" + ("并提交审核上架" if int(listing) == 1 else "（已保存草稿）"),
+        }
+
+    async def update_product_auditfree(self, product_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        pid = str(product_id).strip()
+        if not pid:
+            return {"ok": False, "errcode": -1, "errmsg": "缺少 product_id"}
+        raw = await self._post_api_raw("/channels/ec/product/get", {"product_id": pid, "data_type": 3})
+        if raw.get("errcode", 0) != 0:
+            return {
+                "ok": False,
+                "errcode": raw.get("errcode"),
+                "errmsg": self._explain_product_error(int(raw.get("errcode") or 0), str(raw.get("errmsg") or "")),
+            }
+        online = raw.get("product") or {}
+        edit_raw = raw.get("edit_product") or {}
+        if not online or int(online.get("status", 0) or 0) != 5:
+            return {
+                "ok": False,
+                "errcode": 10020065,
+                "errmsg": "免审更新仅支持在售商品，请改用全量修改商品(staff_update_product)",
+            }
+        if int(edit_raw.get("edit_status", 0) or 0) == 2:
+            return {
+                "ok": False,
+                "errcode": 10020047,
+                "errmsg": "商品当前有草稿正在审核中，请待审核完成或撤回审核后再使用免审更新",
+            }
+
+        p = dict(patch or {})
+        supported_keys = {
+            "skus_patch",
+            "weight_g",
+            "express_template_id",
+            "after_sale_address_id",
+            "seven_day_return",
+            "deliver_method",
+            "hide_in_window",
+            "spu_code",
+            "limited_info",
+        }
+        unsupported_only = any(k in p for k in ("title", "short_title", "desc_text", "attrs", "head_imgs", "desc_imgs", "brand_id")) and not any(
+            p.get(k) is not None for k in supported_keys
+        )
+        if unsupported_only:
+            return {
+                "ok": False,
+                "errcode": -1,
+                "errmsg": "免审更新不支持修改标题/主图/详情/属性/品牌，请改用全量修改商品(staff_update_product)",
+            }
+
+        online_skus = list(online.get("skus") or [])
+        if not online_skus:
+            return {"ok": False, "errcode": 10020038, "errmsg": "线上商品缺少有效 SKU"}
+
+        skus_out: list[dict[str, Any]] = []
+        skus_patch = p.get("skus_patch") or []
+        if isinstance(skus_patch, list) and skus_patch:
+            for sp in skus_patch:
+                if not isinstance(sp, dict):
+                    continue
+                target_sid = str(sp.get("sku_id") or "").strip()
+                target_spec = str(sp.get("spec_value") or sp.get("spec") or "").strip()
+                matched_sku = None
+                for idx, os in enumerate(online_skus):
+                    if target_sid and str(os.get("sku_id") or "") == target_sid:
+                        matched_sku = os
+                        break
+                    if target_spec and target_spec in self._format_sku_label(os, idx):
+                        matched_sku = os
+                        break
+                if matched_sku is None and len(online_skus) == 1 and len(skus_patch) == 1 and not target_sid:
+                    matched_sku = online_skus[0]
+                if matched_sku is None:
+                    return {"ok": False, "errcode": -1, "errmsg": f"未匹配到线上 SKU（sku_id={target_sid or target_spec}）"}
+                entry: dict[str, Any] = {"sku_id": str(matched_sku.get("sku_id"))}
+                if sp.get("sale_price_yuan") is not None:
+                    entry["sale_price"] = int(round(float(sp["sale_price_yuan"]) * 100))
+                elif sp.get("sale_price") is not None:
+                    entry["sale_price"] = int(sp["sale_price"])
+                if sp.get("stock_num") is not None:
+                    entry["stock_info"] = {"diff_type": int(sp.get("diff_type", 3)), "num": int(sp["stock_num"])}
+                elif isinstance(sp.get("stock_info"), dict):
+                    entry["stock_info"] = sp["stock_info"]
+                if sp.get("sku_code"):
+                    entry["sku_code"] = str(sp["sku_code"]).strip()[:100]
+                if sp.get("status") is not None:
+                    entry["status"] = int(sp["status"])
+                skus_out.append(entry)
+        else:
+            skus_out = [{"sku_id": str(s.get("sku_id"))} for s in online_skus if s.get("sku_id")]
+
+        body: dict[str, Any] = {"product_id": pid, "skus": skus_out}
+        if p.get("express_template_id") is not None or p.get("weight_g") is not None:
+            exp = dict(online.get("express_info") or {})
+            if p.get("express_template_id"):
+                exp["template_id"] = str(p["express_template_id"]).strip()
+            if p.get("weight_g") is not None:
+                exp["weight"] = int(p["weight_g"])
+            body["express_info"] = exp
+        if p.get("after_sale_address_id"):
+            body["after_sale_info"] = {"after_sale_address_id": str(p["after_sale_address_id"]).strip()}
+        if p.get("seven_day_return") is not None:
+            extra_svc = dict(online.get("extra_service") or {})
+            extra_svc["seven_day_return"] = int(p["seven_day_return"])
+            body["extra_service"] = extra_svc
+        if p.get("deliver_method") is not None:
+            body["deliver_method"] = int(p["deliver_method"])
+        if p.get("hide_in_window") is not None:
+            body["hide_in_window"] = int(p["hide_in_window"])
+        if p.get("spu_code"):
+            body["spu_code"] = str(p["spu_code"]).strip()
+        if isinstance(p.get("limited_info"), dict):
+            body["limited_info"] = p["limited_info"]
+
+        res = await self._post_api_raw("/channels/ec/product/auditfree", body)
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {
+                "ok": False,
+                "errcode": ec,
+                "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or "")),
+            }
+        self._invalidate_product_caches(pid)
+        return {
+            "ok": True,
+            "errcode": 0,
+            "product_id": pid,
+            "mode": "auditfree",
+            "title": str(online.get("title") or ""),
+            "message": f"商品「{online.get('title') or pid}」已完成免审即时更新",
+        }
+
+    async def cancel_product_audit(self, product_id: str) -> dict[str, Any]:
+        pid = str(product_id).strip()
+        if not pid:
+            return {"ok": False, "errcode": -1, "errmsg": "缺少 product_id"}
+        detail = await self.get_product_detail(pid, data_type=3)
+        if detail.get("ok") is False:
+            return detail
+        if not detail:
+            return {"ok": False, "errcode": 10020052, "errmsg": f"商品 {pid} 不存在"}
+        if int(detail.get("edit_status", 0) or 0) != 2:
+            return {
+                "ok": False,
+                "errcode": 10020044,
+                "errmsg": f"商品当前编辑状态为「{detail.get('edit_status_text')}」，未处于审核中",
+            }
+        res = await self._post_api_raw("/channels/ec/product/audit/cancel", {"product_id": pid})
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {
+                "ok": False,
+                "errcode": ec,
+                "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or "")),
+            }
+        self._invalidate_product_caches(pid)
+        return {
+            "ok": True,
+            "errcode": 0,
+            "product_id": pid,
+            "edit_status": 1,
+            "edit_status_text": "编辑中",
+            "message": f"商品「{detail.get('name') or pid}」已成功撤回审核",
+        }
+
+    async def delete_product(self, product_id: str) -> dict[str, Any]:
+        pid = str(product_id).strip()
+        if not pid:
+            return {"ok": False, "errcode": -1, "errmsg": "缺少 product_id"}
+        detail = await self.get_product_detail(pid, data_type=3)
+        if detail.get("ok") is False:
+            return detail
+        if not detail:
+            return {"ok": False, "errcode": 10020052, "errmsg": f"商品 {pid} 不存在"}
+        if int(detail.get("edit_status", 0) or 0) == 2:
+            return {
+                "ok": False,
+                "errcode": 10020049,
+                "errmsg": "商品正在审核中不可直接删除，请先撤回审核(staff_cancel_product_audit)",
+            }
+        res = await self._post_api_raw("/channels/ec/product/delete", {"product_id": pid})
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {
+                "ok": False,
+                "errcode": ec,
+                "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or "")),
+            }
+        self._invalidate_product_caches(pid)
+        return {
+            "ok": True,
+            "errcode": 0,
+            "product_id": pid,
+            "name": detail.get("name", ""),
+            "status": 9,
+            "message": f"商品「{detail.get('name') or pid}」已删除",
+        }
+
+    async def update_product_stock(self, product_id: str, sku_id: str, diff_type: int, num: int) -> dict[str, Any]:
+        pid = str(product_id).strip()
+        dt = int(diff_type)
+        qty = int(num)
+        if dt not in (1, 2, 3) or qty < 0:
+            return {"ok": False, "errcode": -1, "errmsg": "diff_type 仅支持 1(增加)/2(减少)/3(设置)，且 num 不能为负"}
+        resolved_sid, skus, err = await self._resolve_sku_id(pid, sku_id)
+        if err:
+            return {"ok": False, "errcode": -1, "errmsg": err, "skus": skus}
+
+        res = await self._post_api_raw(
+            "/channels/ec/product/stock/update",
+            {"product_id": pid, "sku_id": resolved_sid, "diff_type": dt, "num": qty},
+        )
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {
+                "ok": False,
+                "errcode": ec,
+                "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or "")),
+            }
+        self._invalidate_product_caches(pid)
+        op_label = {1: "增加", 2: "减少", 3: "设置为"}.get(dt, "调整")
+        return {
+            "ok": True,
+            "errcode": 0,
+            "product_id": pid,
+            "sku_id": resolved_sid,
+            "diff_type": dt,
+            "num": qty,
+            "message": f"SKU {resolved_sid} 库存已{op_label} {qty}",
+        }
+
+    async def get_product_stock_flow(
+        self, product_id: str, sku_id: str = "", *, days: int = 7, page_size: int = 20
+    ) -> dict[str, Any]:
+        pid = str(product_id).strip()
+        resolved_sid, skus, err = await self._resolve_sku_id(pid, sku_id)
+        if err:
+            return {"ok": False, "errcode": -1, "errmsg": err, "skus": skus, "flows": []}
+
+        lookback_days = max(1, min(int(days or 7), 180))
+        limit = max(1, min(int(page_size or 20), 50))
+        end_ts = int(time.time())
+        begin_ts = end_ts - lookback_days * 86400
+        res = await self._post_api_raw(
+            "/channels/ec/product/stock/getflow",
+            {
+                "product_id": pid,
+                "sku_id": resolved_sid,
+                "stock_type": 0,
+                "begin_time": begin_ts,
+                "end_time": end_ts,
+                "page_size": limit,
+            },
+        )
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {
+                "ok": False,
+                "errcode": ec,
+                "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or "")),
+                "flows": [],
+            }
+        raw_flows = (res.get("data") or {}).get("stock_flow_info_list") or []
+        flows = []
+        for item in raw_flows:
+            op_type = int(item.get("op_type", 0) or 0)
+            upd = int(item.get("update_time", 0) or 0)
+            ext = item.get("ext_info") or {}
+            flows.append(
+                {
+                    "op_type": op_type,
+                    "op_text": self._format_stock_flow_op(op_type),
+                    "amount": int(item.get("amount", 0) or 0),
+                    "beginning_amount": int(item.get("beginning_amount", 0) or 0),
+                    "ending_amount": int(item.get("ending_amount", 0) or 0),
+                    "update_time": upd,
+                    "time_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(upd)) if upd else "",
+                    "order_id": str(ext.get("order_id") or ""),
+                }
+            )
+        return {
+            "ok": True,
+            "errcode": 0,
+            "product_id": pid,
+            "sku_id": resolved_sid,
+            "days": lookback_days,
+            "count": len(flows),
+            "flows": flows,
         }
 
     async def get_product_stock(self, product_id: str) -> dict[str, Any]:

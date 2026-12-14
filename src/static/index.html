@@ -1653,10 +1653,15 @@
                 </div>
                 <span class="tag ${badgeClass}">${escapeHtml(p.sale_status || '未知')}${editText}</span>
               </div>
-              <div class="row" style="margin-top:8px;gap:6px;">
+              <div class="row" style="margin-top:8px;gap:6px;flex-wrap:wrap;">
                 ${isOnline
                   ? `<button class="btn danger" onclick="toggleStaffProductShelf('${escapeHtml(p.product_id)}', 'delisting')">一键下架</button>`
                   : `<button class="btn primary" onclick="toggleStaffProductShelf('${escapeHtml(p.product_id)}', 'listing')">一键上架</button>`}
+                <button class="btn secondary" onclick="quickSetProductStock('${escapeHtml(p.product_id)}', ${Number(p.total_stock ?? 0)})">改库存</button>
+                ${Number(p.edit_status) === 2
+                  ? `<button class="btn secondary" onclick="cancelProductAudit('${escapeHtml(p.product_id)}')">撤回审核</button>`
+                  : ''}
+                <button class="btn danger" onclick="deleteStaffProduct('${escapeHtml(p.product_id)}', '${escapeHtml(p.name || p.product_id)}')">删除</button>
               </div>
             </div>
           `;
@@ -1675,6 +1680,51 @@
         await loadStaffProducts();
       } catch (e) {
         showError(`${label}失败: ${e.message}`);
+      }
+    }
+
+    async function quickSetProductStock(productId, currentStock) {
+      const val = prompt(`请输入商品 ${productId} 的目标库存数量（当前总库存：${currentStock}）：`, String(currentStock));
+      if (val === null) return;
+      const num = parseInt(val.trim(), 10);
+      if (Number.isNaN(num) || num < 0) {
+        showError('请输入有效的非负整数库存');
+        return;
+      }
+      try {
+        const res = await apiFetch(`/api/staff/products/${encodeURIComponent(productId)}/stock`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'set', num }),
+        });
+        const data = await res.json();
+        appendStaffOpsBubble('ai', `✅ ${data.message || ('库存已设置为 ' + num)}`);
+        await loadStaffProducts();
+      } catch (e) {
+        showError(`改库存失败: ${e.message}`);
+      }
+    }
+
+    async function cancelProductAudit(productId) {
+      try {
+        const res = await apiFetch(`/api/staff/products/${encodeURIComponent(productId)}/audit/cancel`, { method: 'POST' });
+        const data = await res.json();
+        appendStaffOpsBubble('ai', `✅ ${data.message || '已撤回审核'}`);
+        await loadStaffProducts();
+      } catch (e) {
+        showError(`撤回审核失败: ${e.message}`);
+      }
+    }
+
+    async function deleteStaffProduct(productId, name) {
+      if (!confirm(`确定要永久删除商品「${name}」（${productId}）吗？此操作不可恢复。`)) return;
+      try {
+        const res = await apiFetch(`/api/staff/products/${encodeURIComponent(productId)}`, { method: 'DELETE' });
+        const data = await res.json();
+        appendStaffOpsBubble('ai', `🗑️ ${data.message || '已删除商品'}`);
+        await loadStaffProducts();
+      } catch (e) {
+        showError(`删除商品失败: ${e.message}`);
       }
     }
 

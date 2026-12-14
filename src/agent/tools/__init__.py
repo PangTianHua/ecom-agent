@@ -22,7 +22,7 @@ def build_default_tool_registry(
     register_presales_tools(registry, adapter)
     register_order_tools(registry, adapter)
     register_aftersale_tools(registry, adapter, auto_refund_limit=auto_refund_limit)
-    register_inventory_tools(registry, adapter)
+    register_inventory_tools(registry, adapter, rag=rag)
     register_policy_tools(registry, rag)
     register_handoff_tools(registry)
     return registry

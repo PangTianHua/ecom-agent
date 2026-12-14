@@ -66,6 +66,7 @@ class MockShopAdapter(ChannelAdapter):
             },
         }
         self._next_product_seq = 1003
+        self._stock_flows: dict[str, list[dict[str, Any]]] = {}
 
         self._mock_categories: list[dict[str, Any]] = [
             {
@@ -301,6 +302,252 @@ class MockShopAdapter(ChannelAdapter):
             "sale_status": self._products[pid]["sale_status"],
             "message": "商品已创建并上架（Mock）" if listing == 1 else "商品草稿已创建（Mock）",
         }
+
+    def _sync_mock_product_totals(self, item: dict[str, Any]) -> None:
+        skus = item.get("skus") or []
+        stock_map: dict[str, int] = {}
+        prices: list[float] = []
+        for s in skus:
+            spec = str(s.get("spec") or s.get("sku_id") or "默认")
+            stock_map[spec] = int(s.get("stock_num", 0) or 0)
+            p = float(s.get("price", 0) or 0)
+            if p > 0:
+                prices.append(p)
+        item["stock"] = stock_map
+        item["total_stock"] = sum(stock_map.values())
+        if prices:
+            min_p = round(min(prices), 2)
+            item["price"] = min_p
+            item["price_yuan"] = min_p
+
+    async def update_product(self, product_id: str, patch: dict[str, Any], *, listing: int = 1) -> dict[str, Any]:
+        pid = str(product_id).strip()
+        item = self._products.get(pid)
+        if not item:
+            return {"ok": False, "errcode": 10020052, "errmsg": f"商品 {pid} 不存在"}
+        if int(item.get("edit_status", 4)) == 2:
+            return {"ok": False, "errcode": 10020047, "errmsg": "商品正在审核中，请先撤回审核后再修改"}
+        p = dict(patch or {})
+        if p.get("title"):
+            item["name"] = str(p["title"]).strip()[:60]
+        if "short_title" in p and p["short_title"] is not None:
+            item["short_title"] = str(p["short_title"]).strip()[:20]
+        if "aftersale_desc" in p and p["aftersale_desc"] is not None:
+            item["aftersale_desc"] = str(p["aftersale_desc"]).strip()
+        if p.get("desc_text") is not None:
+            desc_info = dict(item.get("desc_info") or {})
+            desc_info["desc"] = str(p["desc_text"]).strip()
+            item["desc_info"] = desc_info
+        if isinstance(p.get("head_imgs"), list) and len(p["head_imgs"]) >= 3:
+            item["head_imgs"] = list(p["head_imgs"])[:9]
+        if p.get("attrs") is not None:
+            attrs = dict(item.get("attrs") or {})
+            raw_a = p["attrs"]
+            if isinstance(raw_a, dict):
+                for k, v in raw_a.items():
+                    if str(k).strip() and str(v).strip():
+                        attrs[str(k).strip()] = str(v).strip()
+            elif isinstance(raw_a, list):
+                for a in raw_a:
+                    if isinstance(a, dict) and a.get("attr_key") and a.get("attr_value"):
+                        attrs[str(a["attr_key"]).strip()] = str(a["attr_value"]).strip()
+            item["attrs"] = attrs
+        if p.get("express_template_id") or p.get("weight_g") is not None:
+            exp = dict(item.get("express_info") or {})
+            if p.get("express_template_id"):
+                exp["template_id"] = str(p["express_template_id"]).strip()
+            if p.get("weight_g") is not None:
+                exp["weight"] = int(p["weight_g"])
+            item["express_info"] = exp
+        if p.get("after_sale_address_id"):
+            item["after_sale_info"] = {"after_sale_address_id": str(p["after_sale_address_id"]).strip()}
+        if p.get("seven_day_return") is not None:
+            item["extra_service"] = {"seven_day_return": int(p["seven_day_return"])}
+
+        if isinstance(p.get("skus_patch"), list) and p["skus_patch"]:
+            cur_skus = list(item.get("skus") or [])
+            for sp in p["skus_patch"]:
+                if not isinstance(sp, dict):
+                    continue
+                target_sid = str(sp.get("sku_id") or "").strip()
+                target_spec = str(sp.get("spec_value") or sp.get("spec") or "").strip()
+                matched = None
+                for cs in cur_skus:
+                    if target_sid and str(cs.get("sku_id") or "") == target_sid:
+                        matched = cs
+                        break
+                    if target_spec and target_spec in str(cs.get("spec") or ""):
+                        matched = cs
+                        break
+                if matched is None and len(cur_skus) == 1 and len(p["skus_patch"]) == 1 and not target_sid:
+                    matched = cur_skus[0]
+                if matched is not None:
+                    if sp.get("sale_price_yuan") is not None:
+                        matched["price"] = round(float(sp["sale_price_yuan"]), 2)
+                    elif sp.get("sale_price") is not None:
+                        matched["price"] = round(int(sp["sale_price"]) / 100.0, 2)
+                    if sp.get("stock_num") is not None:
+                        matched["stock_num"] = int(sp["stock_num"])
+                else:
+                    price_y = (
+                        round(float(sp["sale_price_yuan"]), 2)
+                        if sp.get("sale_price_yuan") is not None
+                        else round(int(sp.get("sale_price") or 0) / 100.0, 2)
+                    )
+                    if price_y > 0:
+                        cur_skus.append(
+                            {
+                                "sku_id": f"{pid}_S{len(cur_skus) + 1}",
+                                "spec": target_spec or f"规格{len(cur_skus) + 1}",
+                                "price": price_y,
+                                "stock_num": int(sp.get("stock_num", 0)),
+                            }
+                        )
+            item["skus"] = cur_skus
+        self._sync_mock_product_totals(item)
+        item["status"] = 5 if int(listing) == 1 else item.get("status", 0)
+        item["sale_status"] = "在售" if int(listing) == 1 else item.get("sale_status", "草稿/待上架")
+        item["edit_status"] = 4 if int(listing) == 1 else 1
+        item["edit_status_text"] = "审核通过" if int(listing) == 1 else "编辑中"
+        return {
+            "ok": True,
+            "errcode": 0,
+            "product_id": pid,
+            "update_time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "listing": int(listing),
+            "title": item["name"],
+            "message": f"商品「{item['name']}」已更新（Mock）",
+        }
+
+    async def update_product_auditfree(self, product_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        pid = str(product_id).strip()
+        item = self._products.get(pid)
+        if not item:
+            return {"ok": False, "errcode": 10020052, "errmsg": f"商品 {pid} 不存在"}
+        if int(item.get("status", 0)) != 5:
+            return {"ok": False, "errcode": 10020065, "errmsg": "免审更新仅支持在售商品"}
+        if int(item.get("edit_status", 4)) == 2:
+            return {"ok": False, "errcode": 10020047, "errmsg": "商品正在审核中"}
+        p = dict(patch or {})
+        supported = {"skus_patch", "weight_g", "express_template_id", "after_sale_address_id", "seven_day_return", "deliver_method", "hide_in_window"}
+        if any(k in p for k in ("title", "short_title", "desc_text", "attrs", "head_imgs")) and not any(p.get(k) is not None for k in supported):
+            return {"ok": False, "errcode": -1, "errmsg": "免审更新不支持修改标题/主图/详情/属性"}
+        if isinstance(p.get("skus_patch"), list):
+            cur_skus = list(item.get("skus") or [])
+            for sp in p["skus_patch"]:
+                if not isinstance(sp, dict):
+                    continue
+                target_sid = str(sp.get("sku_id") or "").strip()
+                target_spec = str(sp.get("spec_value") or sp.get("spec") or "").strip()
+                matched = None
+                for cs in cur_skus:
+                    if target_sid and str(cs.get("sku_id") or "") == target_sid:
+                        matched = cs
+                        break
+                    if target_spec and target_spec in str(cs.get("spec") or ""):
+                        matched = cs
+                        break
+                if matched is None and len(cur_skus) == 1 and len(p["skus_patch"]) == 1 and not target_sid:
+                    matched = cur_skus[0]
+                if matched is None:
+                    return {"ok": False, "errcode": -1, "errmsg": "未匹配到线上 SKU"}
+                if sp.get("sale_price_yuan") is not None:
+                    matched["price"] = round(float(sp["sale_price_yuan"]), 2)
+                elif sp.get("sale_price") is not None:
+                    matched["price"] = round(int(sp["sale_price"]) / 100.0, 2)
+                if sp.get("stock_num") is not None:
+                    matched["stock_num"] = int(sp["stock_num"])
+        self._sync_mock_product_totals(item)
+        return {"ok": True, "errcode": 0, "product_id": pid, "mode": "auditfree", "title": item["name"], "message": f"商品「{item['name']}」已完成免审即时更新（Mock）"}
+
+    async def cancel_product_audit(self, product_id: str) -> dict[str, Any]:
+        pid = str(product_id).strip()
+        item = self._products.get(pid)
+        if not item:
+            return {"ok": False, "errcode": 10020052, "errmsg": f"商品 {pid} 不存在"}
+        if int(item.get("edit_status", 0)) != 2:
+            return {"ok": False, "errcode": 10020044, "errmsg": "商品当前未处于审核中"}
+        item["edit_status"] = 1
+        item["edit_status_text"] = "编辑中"
+        return {"ok": True, "errcode": 0, "product_id": pid, "edit_status": 1, "edit_status_text": "编辑中", "message": f"商品「{item['name']}」已撤回审核（Mock）"}
+
+    async def delete_product(self, product_id: str) -> dict[str, Any]:
+        pid = str(product_id).strip()
+        item = self._products.get(pid)
+        if not item:
+            return {"ok": False, "errcode": 10020052, "errmsg": f"商品 {pid} 不存在"}
+        if int(item.get("edit_status", 0)) == 2:
+            return {"ok": False, "errcode": 10020049, "errmsg": "商品正在审核中不可直接删除"}
+        self._products.pop(pid, None)
+        return {"ok": True, "errcode": 0, "product_id": pid, "name": item.get("name", ""), "status": 9, "message": f"商品「{item.get('name') or pid}」已删除（Mock）"}
+
+    async def update_product_stock(self, product_id: str, sku_id: str, diff_type: int, num: int) -> dict[str, Any]:
+        pid = str(product_id).strip()
+        item = self._products.get(pid)
+        if not item:
+            return {"ok": False, "errcode": 10020052, "errmsg": f"商品 {pid} 不存在"}
+        skus = item.get("skus") or []
+        sid = str(sku_id or "").strip()
+        target = None
+        if not sid and len(skus) == 1:
+            target = skus[0]
+            sid = str(target["sku_id"])
+        else:
+            for s in skus:
+                if str(s.get("sku_id") or "") == sid:
+                    target = s
+                    break
+        if target is None:
+            return {"ok": False, "errcode": -1, "errmsg": "请指定有效 sku_id" if len(skus) > 1 else "未找到目标 SKU", "skus": skus}
+
+        dt = int(diff_type)
+        qty = int(num)
+        if dt not in (1, 2, 3) or qty < 0:
+            return {"ok": False, "errcode": -1, "errmsg": "diff_type 仅支持 1/2/3 且 num>=0"}
+        before = int(target.get("stock_num", 0))
+        if dt == 1:
+            after = before + qty
+        elif dt == 2:
+            after = max(0, before - qty)
+        else:
+            after = qty
+        target["stock_num"] = after
+        self._sync_mock_product_totals(item)
+
+        flow_key = f"{pid}:{sid}"
+        op_map = {1: (2, "增加库存"), 2: (3, "减少库存"), 3: (0, "设置库存")}
+        op_code, op_text = op_map[dt]
+        now_ts = int(time.time())
+        self._stock_flows.setdefault(flow_key, []).insert(
+            0,
+            {
+                "op_type": op_code,
+                "op_text": op_text,
+                "amount": qty,
+                "beginning_amount": before,
+                "ending_amount": after,
+                "update_time": now_ts,
+                "time_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts)),
+                "order_id": "",
+            },
+        )
+        return {"ok": True, "errcode": 0, "product_id": pid, "sku_id": sid, "diff_type": dt, "num": qty, "ending_stock": after, "message": f"SKU {sid} 库存已更新为 {after}（Mock）"}
+
+    async def get_product_stock_flow(
+        self, product_id: str, sku_id: str = "", *, days: int = 7, page_size: int = 20
+    ) -> dict[str, Any]:
+        pid = str(product_id).strip()
+        item = self._products.get(pid)
+        if not item:
+            return {"ok": False, "errcode": 10020052, "errmsg": f"商品 {pid} 不存在", "flows": []}
+        skus = item.get("skus") or []
+        sid = str(sku_id or "").strip()
+        if not sid and len(skus) == 1:
+            sid = str(skus[0]["sku_id"])
+        if not sid:
+            return {"ok": False, "errcode": -1, "errmsg": "该商品包含多个 SKU，请指定 sku_id", "skus": skus, "flows": []}
+        flows = list(self._stock_flows.get(f"{pid}:{sid}", []))[:page_size]
+        return {"ok": True, "errcode": 0, "product_id": pid, "sku_id": sid, "days": days, "count": len(flows), "flows": flows}
 
     async def list_orders(self, buyer_id: str) -> list[dict[str, Any]]:
         matched = [o for o in self._orders.values() if o["buyer_id"] == buyer_id]

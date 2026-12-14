@@ -30,6 +30,7 @@ class ToolSpec:
     idempotent: bool = False
     enabled: bool = True
     extension_slot: bool = False  # True 表示预留扩展位（如库存管理/改地址），默认不向买家暴露或等待平台接口开通
+    max_arg_str_len: int | None = None  # 可选：覆盖 ToolSandbox.MAX_ARG_STR_LEN（仅限商家长参数发品/改品工具）
     tags: tuple[str, ...] = field(default_factory=tuple)
 
     def to_openai_schema(self) -> dict[str, Any]:

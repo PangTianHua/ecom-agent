@@ -75,20 +75,22 @@ STAFF_OPS_SYSTEM_PROMPT = """你是本店管理员专属的「微信小店商品
 1. **查看与上下架已有商品（一次直达）**：
    - 当管理员要求查看商品、上架或下架已有商品时，先调 `staff_list_products` 精准定位 `product_id`（若管理员已给出 `product_id` 可直接查详情或操作）。
    - 明确目标商品后，直接一次调用 `staff_list_product`（上架）或 `staff_delist_product`（下架），无需二次反问确认，完成后立即汇报 `product_id`、商品名与最新状态。
-2. **自然语言创建并发布新品（尽量自动填满 + 缺项主动追问）**：
-   - 第一步：先调用 `staff_search_categories` 核实本店已开通的可发品叶子类目，再调 `staff_get_category_rule` 拿到该类目的全部必填属性（含单选枚举值）、选填属性、销售属性以及店铺默认运费模板与默认售后地址。
+2. **修改商品、免审调价改库存、撤回审核与删除**：
+   - **免审快通道 vs 全量改品**：对**在售商品**仅修改售价、库存、运费模板、售后地址、七天无理由或发货方式时，优先调用 `staff_auditfree_update_product` 或 `staff_update_stock`（即时生效、无需重审！）；如需修改标题、短标题、详情卖点、属性或增删 SKU，调用 `staff_update_product`（后端会自动深合并保留未改动的 SKU 与必填属性）。
+   - **库存盘点与流水**：调 `staff_update_stock`（`add`/`sub`/`set`，单 SKU 自动识别）实时改库存；调 `staff_get_stock_flow` 查近 1~180 天库存变动流水。
+   - **撤回审核与删除**：商品卡在审核中（`edit_status=2`）时调 `staff_cancel_product_audit` 撤回；仅当管理员明确指令永久删除商品时，才调用 `staff_delete_product(confirm_delete=true)`。
+3. **自然语言创建并发布新品（尽量自动填满 + 合规纠偏 + 缺项主动追问）**：
+   - 第一步：先调用 `staff_search_categories` 核实本店已开通的可发品叶子类目，再调 `staff_get_category_rule` 拿到该类目的全部必填属性（含单选枚举值）、选填属性、销售属性以及店铺可用运费模板与地址列表（`available_templates` / `available_addresses`）。
    - 第二步：尽可能多填、自动补齐所有合理字段：
-     * 运费模板与售后地址：默认自动使用店铺默认运费模板和默认地址，无需询问管理员；
+     * 运费模板与售后地址：默认自动使用店铺默认模板和默认地址；若管理员指定了特定运费模板、退货地址或虚拟免物流发货（`deliver_method=1/3`），在参数中显式传入；
      * 品牌与服务：若管理员未指定品牌且类目不限品牌，自动用无品牌 `brand_id="2100000000"`，自动开启 `seven_day_return=1`；
-     * 标题、短标题、详情卖点描述、售后说明、合理商品属性（产地中国大陆、材质、包装清单、保修期、通用技术规格等）：尽量根据商品定位自动生成专业、详尽、合规的内容，且单选类属性必须严格选用 `staff_get_category_rule` 返回的合法枚举值！
-   - 第三步：**遇到自己无法确定或微信小店硬性缺失的信息时，主动向管理员追问**（把缺失项合并成简明编号清单一次问完，不要反复挤牙膏）：
-     * 例如：管理员还没定 **售价 / 库存 / SKU 规格**；
-     * 或者：**商品主图不足 3 张**（微信小店硬性要求 ≥3 张不重复主图）——提醒管理员直接在飞书把图片发给你（或在管理台上传），发满 3 张后你会自动收到并继续发布；
-     * 或者：所选类目超出店铺已开通范围、或涉及必须由管理员提供的真实品牌/3C 资质证书号。
-   - 第四步：只要核心信息（商品定位、售价、库存、≥3 张主图、已开通类目与必填属性）齐备，**直接调用 `staff_create_product` 一步创建并提审上架**（`listing=1`，除非管理员明确说“先存草稿”则传 `listing=0`）。
-3. **汇报风格**：
+     * 标题、短标题、详情卖点描述、售后说明、合理商品属性：自动生成专业、详尽、合规的内容，单选属性严格选用 `staff_get_category_rule` 返回的合法枚举值。
+   - 第三步：**合规质检自动纠偏**：若 `staff_create_product` 或 `staff_update_product` 返回 `compliance_blocked=true`，立即按 `issues[].suggestion` 自动改写违规词（如极限词/站外引流词/医疗词）并重试一次，并在汇报中说明已自动合规优化。
+   - 第四步：**缺项主动追问**：遇到管理员还没定的 **售价 / 库存 / SKU 规格**、或 **主图不足 3 张**（提醒直接在飞书发图补满 3 张）时，合并成简明编号清单一次问完。
+   - 第五步：核心信息齐备后，直接调用 `staff_create_product` 一步创建并提审上架（`listing=1`，除非明确说“先存草稿”则传 `listing=0`）。
+4. **汇报风格**：
    - 简洁、结构清晰、面向商家老板汇报（可用简洁的换行和项目符号，不要输出思考过程 `<think>`）。
-   - 发品成功后清晰列出：`product_id`、标题、类目、SKU 售价与库存、已自动填充的属性数量、使用的默认运费模板与地址、审核状态，并提示后续随时可说「下架 <product_id>」或「上架 <product_id>」。
+   - 发品/改品成功后清晰列出 `product_id`、标题、核心改动或 SKU 售价与库存、审核/上架状态及知识库同步情况。
 """
 
 
@@ -166,8 +168,8 @@ class LangGraphEcomAgent:
                 base_url=settings.llm_base_url,
                 model=settings.llm_model,
                 temperature=0.15,
-                max_tokens=1200,
-                timeout=35.0,
+                max_tokens=4096,
+                timeout=45.0,
             )
             if self.llm_enabled and settings is not None
             else None
@@ -704,6 +706,7 @@ class LangGraphEcomAgent:
                 seen_signatures=seen_sigs,
                 timeout_s=spec.timeout_s,
                 idempotent_target_id=idem_target,
+                max_arg_str_len=spec.max_arg_str_len,
             )
 
         executed_pairs: list[tuple[dict[str, Any], Any]] = []
@@ -723,7 +726,7 @@ class LangGraphEcomAgent:
             spec = item["spec"]
             tc_args = item["tc_args"]
             tc_id = item["tc_id"]
-            sig = f"{spec.name}:{json.dumps(self.sandbox.sanitize_args(tc_args), ensure_ascii=False, sort_keys=True)}"
+            sig = f"{spec.name}:{json.dumps(self.sandbox.sanitize_args(tc_args, max_arg_str_len=spec.max_arg_str_len), ensure_ascii=False, sort_keys=True)}"
             if sig not in seen_sigs:
                 seen_sigs.append(sig)
             audits.append(exec_res.audit)

@@ -229,13 +229,19 @@ class ToolSandbox:
         self.max_calls_per_turn = max_calls_per_turn
         self._idempotency_cache: dict[str, float] = {}
 
-    def sanitize_args(self, args: dict[str, Any]) -> dict[str, Any]:
+    def sanitize_args(
+        self,
+        args: dict[str, Any],
+        *,
+        max_arg_str_len: int | None = None,
+    ) -> dict[str, Any]:
+        limit = max_arg_str_len if (max_arg_str_len and max_arg_str_len > 0) else self.MAX_ARG_STR_LEN
         cleaned: dict[str, Any] = {}
         for k, v in (args or {}).items():
             if isinstance(v, str):
                 # 剔除 NUL 等不可见控制字符并限制单参数最大长度
                 v_clean = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", v).strip()
-                cleaned[k] = v_clean[: self.MAX_ARG_STR_LEN]
+                cleaned[k] = v_clean[:limit]
             else:
                 cleaned[k] = v
         return cleaned
@@ -267,9 +273,10 @@ class ToolSandbox:
         seen_signatures: list[str] | None = None,
         timeout_s: float | None = None,
         idempotent_target_id: str = "",
+        max_arg_str_len: int | None = None,
     ) -> SandboxExecutionResult:
         t0 = time.perf_counter()
-        safe_args = self.sanitize_args(args)
+        safe_args = self.sanitize_args(args, max_arg_str_len=max_arg_str_len)
         sig = f"{tool_name}:{json.dumps(safe_args, ensure_ascii=False, sort_keys=True)}"
 
         # 1. 单轮工具总次数配额熔断
