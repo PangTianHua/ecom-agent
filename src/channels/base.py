@@ -109,3 +109,64 @@ class ChannelAdapter(ABC):
     ) -> dict[str, Any]:
         """查询指定 SKU 库存变更流水"""
         return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持查询库存流水", "flows": []}
+
+    # ---- v0.9.0 优惠券、限时抢购与订单履约 ----
+
+    async def create_coupon(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持创建优惠券"}
+
+    async def list_coupons(self, status: int = 2, page: int = 1, page_size: int = 20) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持查询优惠券", "coupons": []}
+
+    async def update_coupon_status(self, coupon_id: str, status: int) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持更新优惠券状态"}
+
+    async def create_flash_sale(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持创建限时抢购"}
+
+    async def list_flash_sales(self, status: int | None = None, page_size: int = 20) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持查询限时抢购", "tasks": []}
+
+    async def stop_flash_sale(self, task_id: str) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持停止限时抢购"}
+
+    async def list_merchant_orders(
+        self, status: int | None = 20, *, days: int = 7, page_size: int = 30
+    ) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持商家全店订单列表", "orders": []}
+
+    async def list_delivery_companies(self, ewaybill_only: bool = False) -> list[dict[str, Any]]:
+        return []
+
+    async def ship_order(
+        self,
+        order_id: str,
+        *,
+        deliver_type: int = 1,
+        delivery_id: str = "",
+        waybill_id: str = "",
+        product_infos: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持订单发货"}
+
+    async def update_order_merchant_notes(
+        self, order_id: str, merchant_notes: str, *, tag_color: int | None = None
+    ) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持更新商家备注"}
+
+    # ---- v1.0.0 电商罗盘 BI 与资金结算 ----
+
+    async def get_compass_shop_overall(self, ds: str = "") -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持罗盘店铺概览"}
+
+    async def get_compass_product_list(self, ds: str = "", *, limit: int = 15, offset: int = 0) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持罗盘商品列表", "products": []}
+
+    async def get_compass_product_data(self, product_id: str, ds: str = "") -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持罗盘单品数据"}
+
+    async def get_funds_balance(self) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持查询账户余额"}
+
+    async def get_funds_flow_list(self, *, days: int = 7, page_size: int = 15) -> dict[str, Any]:
+        return {"ok": False, "errcode": -1, "errmsg": "当前渠道暂不支持查询资金流水", "flows": []}

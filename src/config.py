@@ -69,6 +69,13 @@ class Settings:
     gemini_embed_daily_limit: int
     gemini_embed_rpm_limit: int
     gemini_embed_daily_char_limit: int
+    # v0.9.0+ 商家毛利底线与定时巡检/早报参数
+    default_min_margin_pct: float
+    enable_ops_scheduler: bool
+    ops_patrol_interval_minutes: int
+    unshipped_alert_hours: float
+    low_stock_threshold: int
+    daily_brief_hour: int
 
     @property
     def db_path(self) -> Path:
@@ -149,6 +156,12 @@ def load_settings() -> Settings:
         gemini_embed_daily_limit=int(os.getenv("GEMINI_EMBED_DAILY_LIMIT", "800")),
         gemini_embed_rpm_limit=int(os.getenv("GEMINI_EMBED_RPM_LIMIT", "80")),
         gemini_embed_daily_char_limit=int(os.getenv("GEMINI_EMBED_DAILY_CHAR_LIMIT", "500000")),
+        default_min_margin_pct=float(os.getenv("DEFAULT_MIN_MARGIN_PCT", "15.0")),
+        enable_ops_scheduler=_env_bool("ENABLE_OPS_SCHEDULER", True),
+        ops_patrol_interval_minutes=int(os.getenv("OPS_PATROL_INTERVAL_MINUTES", "60")),
+        unshipped_alert_hours=float(os.getenv("UNSHIPPED_ALERT_HOURS", "24.0")),
+        low_stock_threshold=int(os.getenv("LOW_STOCK_THRESHOLD", "5")),
+        daily_brief_hour=int(os.getenv("DAILY_BRIEF_HOUR", "9")),
     )
 
 

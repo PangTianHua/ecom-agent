@@ -67,6 +67,10 @@ class MockShopAdapter(ChannelAdapter):
         }
         self._next_product_seq = 1003
         self._stock_flows: dict[str, list[dict[str, Any]]] = {}
+        self._coupons: dict[str, dict[str, Any]] = {}
+        self._next_coupon_seq = 9001
+        self._flash_sales: dict[str, dict[str, Any]] = {}
+        self._next_flash_seq = 7001
 
         self._mock_categories: list[dict[str, Any]] = [
             {
@@ -100,9 +104,18 @@ class MockShopAdapter(ChannelAdapter):
                 "order_id": "ORD20261206001",
                 "buyer_id": "buyer_demo_001",
                 "product_id": "P001",
+                "sku_id": "S002",
                 "product_name": "重磅 280g 纯棉短袖 T 恤（白色 M 码）",
                 "amount": 89.0,
+                "order_price_yuan": 89.0,
                 "status": "已发货",
+                "status_code": 30,
+                "status_text": "待收货（已发货/服务中）",
+                "create_time": int(time.time()) - 3600 * 48,
+                "merchant_notes": "",
+                "deliver_method": 0,
+                "delivery_area": "浙江省杭州市西湖区",
+                "product_infos": [{"product_id": "P001", "sku_id": "S002", "title": "重磅 280g 纯棉短袖 T 恤", "sku_cnt": 1, "sale_price_yuan": 89.0}],
                 "logistics": "顺丰速运 SF1234567890（当前位于：杭州转运中心，预计明日送达）",
                 "can_intercept": False,
             },
@@ -110,9 +123,18 @@ class MockShopAdapter(ChannelAdapter):
                 "order_id": "ORD20261206002",
                 "buyer_id": "buyer_demo_001",
                 "product_id": "P002",
+                "sku_id": "S006",
                 "product_name": "UPF50+ 冰丝防晒外套（浅灰 L 码）",
                 "amount": 159.0,
+                "order_price_yuan": 159.0,
                 "status": "待发货",
+                "status_code": 20,
+                "status_text": "待发货（买家已支付，等待商家发货/安排服务）",
+                "create_time": int(time.time()) - 3600 * 30,
+                "merchant_notes": "",
+                "deliver_method": 0,
+                "delivery_area": "北京市朝阳区",
+                "product_infos": [{"product_id": "P002", "sku_id": "S006", "title": "UPF50+ 冰丝防晒外套", "sku_cnt": 1, "sale_price_yuan": 159.0}],
                 "logistics": "仓库配货中，尚未揽收",
                 "can_intercept": True,
             },
@@ -605,3 +627,203 @@ class MockShopAdapter(ChannelAdapter):
             return {"errcode": 404, "errmsg": f"售后单 {aftersale_order_id} 不存在"}
         item["status"] = f"已拒绝（原因：{reason}）"
         return {"errcode": 0, "errmsg": "ok", "aftersale": item}
+
+    # ---- v0.9.0 优惠券、限时抢购与订单履约（Mock 实现） ----
+
+    async def create_coupon(self, payload: dict[str, Any]) -> dict[str, Any]:
+        name = str(payload.get("name") or "").strip()
+        if not name or len(name) > 10:
+            return {"ok": False, "errcode": -1, "errmsg": "优惠券名称必填且不超过 10 个字"}
+        cid = f"CPN{self._next_coupon_seq}"
+        self._next_coupon_seq += 1
+        rec = {
+            "coupon_id": cid,
+            "name": name,
+            "type": int(payload.get("type", 102) or 102),
+            "status": 1,
+            "status_text": "编辑中",
+            "discount_info": payload.get("discount_info") or {},
+            "receive_info": payload.get("receive_info") or {},
+            "stock_info": {"issued_num": int((payload.get("receive_info") or {}).get("total_num", 100)), "receive_num": 0, "used_num": 0},
+        }
+        self._coupons[cid] = rec
+        return {"ok": True, "errcode": 0, "coupon_id": cid, "name": name, "status": 1, "message": f"优惠券「{name}」已创建（Mock）"}
+
+    async def list_coupons(self, status: int = 2, page: int = 1, page_size: int = 20) -> dict[str, Any]:
+        items = [c for c in self._coupons.values() if int(c.get("status", 1)) == int(status)]
+        return {"ok": True, "errcode": 0, "total_num": len(items), "coupons": items[:page_size]}
+
+    async def update_coupon_status(self, coupon_id: str, status: int) -> dict[str, Any]:
+        cid = str(coupon_id).strip()
+        c = self._coupons.get(cid)
+        if not c:
+            return {"ok": False, "errcode": 404, "errmsg": f"优惠券 {cid} 不存在"}
+        st = int(status)
+        if st not in (2, 4, 5):
+            return {"ok": False, "errcode": -1, "errmsg": "status 仅支持 2/4/5"}
+        labels = {2: "已生效", 4: "已作废", 5: "已删除"}
+        c["status"] = st
+        c["status_text"] = labels[st]
+        return {"ok": True, "errcode": 0, "coupon_id": cid, "status": st, "status_text": labels[st]}
+
+    async def create_flash_sale(self, payload: dict[str, Any]) -> dict[str, Any]:
+        pid = str(payload.get("product_id") or "").strip()
+        if pid not in self._products:
+            return {"ok": False, "errcode": 10020052, "errmsg": f"商品 {pid} 不存在"}
+        tid = f"FLASH{self._next_flash_seq}"
+        self._next_flash_seq += 1
+        rec = {
+            "task_id": tid,
+            "product_id": pid,
+            "status": 1,
+            "title": str(payload.get("title") or "限时秒杀"),
+            "start_time": int(payload.get("start_time", int(time.time()))),
+            "end_time": int(payload.get("end_time", int(time.time()) + 3600)),
+            "limit_purchase_num": int(payload.get("limit_purchase_num", 0) or 0),
+            "limited_discount_skus": list(payload.get("limited_discount_skus") or []),
+        }
+        self._flash_sales[tid] = rec
+        return {"ok": True, "errcode": 0, "task_id": tid, "product_id": pid, "message": f"限时抢购任务已创建（Mock: {tid}）"}
+
+    async def list_flash_sales(self, status: int | None = None, page_size: int = 20) -> dict[str, Any]:
+        items = list(self._flash_sales.values())
+        if status is not None:
+            items = [t for t in items if int(t.get("status", 1)) == int(status)]
+        return {"ok": True, "errcode": 0, "total_num": len(items), "tasks": items[:page_size]}
+
+    async def stop_flash_sale(self, task_id: str) -> dict[str, Any]:
+        tid = str(task_id).strip()
+        t = self._flash_sales.get(tid)
+        if not t:
+            return {"ok": False, "errcode": 404, "errmsg": f"限时抢购任务 {tid} 不存在"}
+        t["status"] = 2
+        return {"ok": True, "errcode": 0, "task_id": tid, "message": f"限时抢购任务 {tid} 已停止（Mock）"}
+
+    async def list_merchant_orders(
+        self, status: int | None = 20, *, days: int = 7, page_size: int = 30
+    ) -> dict[str, Any]:
+        cutoff = int(time.time()) - max(1, min(int(days or 7), 7)) * 86400
+        out = []
+        for o in self._orders.values():
+            if int(o.get("create_time", 0)) < cutoff:
+                continue
+            if status is not None and int(o.get("status_code", 0)) != int(status):
+                continue
+            out.append(dict(o))
+        return {"ok": True, "errcode": 0, "count": len(out[:page_size]), "orders": out[:page_size]}
+
+    async def list_delivery_companies(self, ewaybill_only: bool = False) -> list[dict[str, Any]]:
+        return [
+            {"delivery_id": "SF", "delivery_name": "顺丰速运"},
+            {"delivery_id": "ZTO", "delivery_name": "中通快递"},
+            {"delivery_id": "YTO", "delivery_name": "圆通速递"},
+            {"delivery_id": "JD", "delivery_name": "京东物流"},
+        ]
+
+    async def ship_order(
+        self,
+        order_id: str,
+        *,
+        deliver_type: int = 1,
+        delivery_id: str = "",
+        waybill_id: str = "",
+        product_infos: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        oid = str(order_id).strip()
+        order = self._orders.get(oid)
+        if not order:
+            return {"ok": False, "errcode": 404, "errmsg": f"订单 {oid} 不存在"}
+        dt = int(deliver_type)
+        if dt == 1 and not str(waybill_id or "").strip():
+            return {"ok": False, "errcode": -1, "errmsg": "快递发货必须提供运单号 waybill_id"}
+        alias = {"顺丰": "SF", "顺丰速运": "SF", "中通": "ZTO", "圆通": "YTO", "京东": "JD"}
+        did = alias.get(delivery_id.strip(), delivery_id.strip().upper() or "SF") if dt == 1 else ""
+        order["status"] = "已发货"
+        order["status_code"] = 30
+        order["status_text"] = "待收货（已发货/服务中）"
+        order["can_intercept"] = False
+        order["logistics"] = f"{did} {waybill_id}" if dt == 1 else "虚拟商品无需物流已自动履约"
+        return {"ok": True, "errcode": 0, "order_id": oid, "deliver_type": dt, "delivery_id": did, "waybill_id": waybill_id, "message": f"订单 {oid} 已完成发货（Mock）"}
+
+    async def update_order_merchant_notes(
+        self, order_id: str, merchant_notes: str, *, tag_color: int | None = None
+    ) -> dict[str, Any]:
+        oid = str(order_id).strip()
+        order = self._orders.get(oid)
+        if not order:
+            return {"ok": False, "errcode": 404, "errmsg": f"订单 {oid} 不存在"}
+        order["merchant_notes"] = str(merchant_notes or "").strip()
+        return {"ok": True, "errcode": 0, "order_id": oid, "merchant_notes": order["merchant_notes"], "message": f"订单 {oid} 商家备注已更新（Mock）"}
+
+    # ---- v1.0.0 电商罗盘 BI 与资金结算（Mock 实现） ----
+
+    async def get_compass_shop_overall(self, ds: str = "") -> dict[str, Any]:
+        target_ds = (ds or "").strip() or time.strftime("%Y%m%d", time.localtime(time.time() - 86400))
+        return {
+            "ok": True,
+            "errcode": 0,
+            "ds": target_ds,
+            "pay_gmv_yuan": 2480.0,
+            "pay_uv": 18,
+            "pay_order_cnt": 21,
+            "pay_refund_gmv_yuan": 159.0,
+            "live_pay_gmv_yuan": 680.0,
+            "feed_pay_gmv_yuan": 320.0,
+            "product_click_uv": 450,
+            "conversion_rate_pct": 4.0,
+            "refund_rate_pct": 6.41,
+        }
+
+    async def get_compass_product_list(self, ds: str = "", *, limit: int = 15, offset: int = 0) -> dict[str, Any]:
+        target_ds = (ds or "").strip() or time.strftime("%Y%m%d", time.localtime(time.time() - 86400))
+        items = [
+            {
+                "product_id": "P001",
+                "title": "重磅 280g 纯棉短袖 T 恤",
+                "price_yuan": 89.0,
+                "pay_gmv_yuan": 1335.0,
+                "pay_uv": 12,
+                "pay_cnt": 15,
+                "product_click_uv": 300,
+                "conversion_rate_pct": 4.0,
+                "pay_refund_gmv_yuan": 0.0,
+                "pay_refund_ratio_pct": 0.0,
+            },
+            {
+                "product_id": "P002",
+                "title": "UPF50+ 冰丝防晒外套",
+                "price_yuan": 159.0,
+                "pay_gmv_yuan": 1145.0,
+                "pay_uv": 6,
+                "pay_cnt": 6,
+                "product_click_uv": 150,
+                "conversion_rate_pct": 4.0,
+                "pay_refund_gmv_yuan": 159.0,
+                "pay_refund_ratio_pct": 13.89,
+            },
+        ]
+        return {"ok": True, "errcode": 0, "ds": target_ds, "total_count": len(items), "products": items[offset : offset + limit]}
+
+    async def get_compass_product_data(self, product_id: str, ds: str = "") -> dict[str, Any]:
+        target_ds = (ds or "").strip() or time.strftime("%Y%m%d", time.localtime(time.time() - 86400))
+        lst = await self.get_compass_product_list(ds=target_ds, limit=20)
+        for p in lst.get("products") or []:
+            if p["product_id"] == str(product_id):
+                return {
+                    "ok": True,
+                    "errcode": 0,
+                    "ds": target_ds,
+                    **p,
+                    "seller_actual_settle_yuan": round(p["pay_gmv_yuan"] * 0.95, 2),
+                    "seller_predict_settle_yuan": p["pay_gmv_yuan"],
+                }
+        return {"ok": False, "errcode": 10020052, "ds": target_ds, "errmsg": f"未找到商品 {product_id} 的罗盘数据"}
+
+    async def get_funds_balance(self) -> dict[str, Any]:
+        return {"ok": True, "errcode": 0, "available_yuan": 1842.5, "pending_yuan": 318.0, "sub_mchid": "mock_mch_001"}
+
+    async def get_funds_flow_list(self, *, days: int = 7, page_size: int = 15) -> dict[str, Any]:
+        flows = [
+            {"flow_id": "FLOW_001", "flow_type": 1, "amount_yuan": 159.0, "balance_yuan": 1842.5, "bookkeeping_time": int(time.time()) - 3600, "remark": "订单结算入账"}
+        ]
+        return {"ok": True, "errcode": 0, "count": len(flows), "has_more": False, "flows": flows[:page_size]}

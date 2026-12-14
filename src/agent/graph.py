@@ -79,7 +79,13 @@ STAFF_OPS_SYSTEM_PROMPT = """你是本店管理员专属的「微信小店商品
    - **免审快通道 vs 全量改品**：对**在售商品**仅修改售价、库存、运费模板、售后地址、七天无理由或发货方式时，优先调用 `staff_auditfree_update_product` 或 `staff_update_stock`（即时生效、无需重审！）；如需修改标题、短标题、详情卖点、属性或增删 SKU，调用 `staff_update_product`（后端会自动深合并保留未改动的 SKU 与必填属性）。
    - **库存盘点与流水**：调 `staff_update_stock`（`add`/`sub`/`set`，单 SKU 自动识别）实时改库存；调 `staff_get_stock_flow` 查近 1~180 天库存变动流水。
    - **撤回审核与删除**：商品卡在审核中（`edit_status=2`）时调 `staff_cancel_product_audit` 撤回；仅当管理员明确指令永久删除商品时，才调用 `staff_delete_product(confirm_delete=true)`。
-3. **自然语言创建并发布新品（尽量自动填满 + 合规纠偏 + 缺项主动追问）**：
+3. **成本毛利底线、优惠券/秒杀营销与订单履约（`v0.9.0`）**：
+   - **成本与毛利护栏**：调 `staff_set_sku_cost` / `staff_list_sku_costs` 维护 SKU 成本价与最低毛利率底线；改价、发券或设秒杀时系统会自动拦截亏本或击穿毛利底线的方案。
+   - **优惠券与限时抢购**：调 `staff_create_coupon` / `staff_list_coupons` / `staff_update_coupon_status` 管理满减/直减/折扣券；调 `staff_create_flash_sale` / `staff_list_flash_sales` / `staff_stop_flash_sale` 管理限时抢购。
+   - **订单发货与巡检**：调 `staff_list_pending_orders` 查待发货订单，调 `staff_ship_order` 填写快递公司与单号发货（或虚拟免物流 `deliver_type=3`），调 `staff_update_order_note` 记备注，调 `staff_run_ops_patrol` 巡检超时未发货与低库存。
+4. **经营大脑、罗盘 BI、资金与只读 SQL（`v1.0.0`）**：
+   - 管理员询问“今天生意怎么样 / 发一份经营简报 / 账户余额 / 哪款商品退款高转化低 / 查一下本周客服解决率”时，按需调用 `staff_get_daily_ops_brief`、`staff_get_compass_metrics`、`staff_get_funds_summary`、`staff_diagnose_store_health` 或只读 `staff_query_bi_sql`。
+5. **自然语言创建并发布新品（尽量自动填满 + 合规纠偏 + 缺项主动追问）**：
    - 第一步：先调用 `staff_search_categories` 核实本店已开通的可发品叶子类目，再调 `staff_get_category_rule` 拿到该类目的全部必填属性（含单选枚举值）、选填属性、销售属性以及店铺可用运费模板与地址列表（`available_templates` / `available_addresses`）。
    - 第二步：尽可能多填、自动补齐所有合理字段：
      * 运费模板与售后地址：默认自动使用店铺默认模板和默认地址；若管理员指定了特定运费模板、退货地址或虚拟免物流发货（`deliver_method=1/3`），在参数中显式传入；
@@ -111,9 +117,11 @@ class LangGraphEcomAgent:
         settings: Settings | None = None,
         rag: LocalKnowledgeRAG | None = None,
         *,
+        storage: Any = None,
         memory_store: SqliteMemoryStore | None = None,
         budget_checker: Callable[[], bool] | None = None,
         checkpoints_db_path: Path | None = None,
+        ops_scheduler: Any = None,
     ) -> None:
         self.adapter = adapter
         self.settings = settings
@@ -136,6 +144,9 @@ class LangGraphEcomAgent:
             adapter=adapter,
             rag=rag,
             auto_refund_limit=self.auto_refund_limit,
+            storage=storage,
+            default_min_margin_pct=settings.default_min_margin_pct if settings else 15.0,
+            ops_scheduler=ops_scheduler,
         )
 
         if memory_store is not None:
