@@ -132,6 +132,7 @@ class WeChatShopAdapter(ChannelAdapter):
         # 10 分钟类目与运费模板/地址缓存
         self._auth_cats_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._logistics_cache: tuple[float, dict[str, Any]] | None = None
+        self._delivery_companies_cache: tuple[float, list[dict[str, Any]]] | None = None
 
     def _invalidate_product_caches(self, product_id: str | None = None) -> None:
         self._products_cache = None
@@ -1303,6 +1304,274 @@ class WeChatShopAdapter(ChannelAdapter):
             "count": len(flows),
             "flows": flows,
         }
+
+    # ---- v0.9.0 优惠券、限时抢购与订单履约 ----
+
+    COUPON_STATUS_MAP: dict[int, str] = {
+        1: "编辑中",
+        2: "已生效",
+        3: "已过期",
+        4: "已作废",
+        5: "已删除",
+    }
+
+    _COURIER_ALIAS_MAP: dict[str, str] = {
+        "顺丰": "SF",
+        "顺丰速运": "SF",
+        "中通": "ZTO",
+        "中通快递": "ZTO",
+        "圆通": "YTO",
+        "圆通速递": "YTO",
+        "韵达": "YD",
+        "韵达快递": "YD",
+        "申通": "STO",
+        "申通快递": "STO",
+        "京东": "JD",
+        "京东物流": "JD",
+        "邮政": "EMS",
+        "ems": "EMS",
+        "极兔": "JTSD",
+        "极兔速递": "JTSD",
+        "德邦": "DBL",
+        "德邦快递": "DBL",
+    }
+
+    async def create_coupon(self, payload: dict[str, Any]) -> dict[str, Any]:
+        body = dict(payload or {})
+        name = str(body.get("name") or "").strip()
+        if not name or len(name) > 10:
+            return {"ok": False, "errcode": -1, "errmsg": "优惠券名称必填且不超过 10 个字"}
+        ctype = int(body.get("type", 0) or 0)
+        if ctype not in (1, 2, 3, 4, 101, 102, 103, 104):
+            return {"ok": False, "errcode": -1, "errmsg": f"不支持的优惠券类型 type={ctype}"}
+        d_info = body.get("discount_info") or {}
+        if d_info.get("discount_fee") is not None and int(d_info["discount_fee"]) > 20000:
+            return {"ok": False, "errcode": -1, "errmsg": "微信小店单张优惠券面额上限为 200 元（20000 分）"}
+        if d_info.get("discount_num") is not None:
+            dn = int(d_info["discount_num"])
+            if dn < 1000 or dn > 10000 or dn % 100 != 0:
+                return {"ok": False, "errcode": -1, "errmsg": "折扣力度 discount_num 须为 1000~10000 之间的 100 整数倍（如 8500 表示 8.5 折）"}
+
+        res = await self._post_api_raw("/channels/ec/coupon/create", body)
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or ""))}
+        cid = str((res.get("data") or {}).get("coupon_id") or "")
+        return {"ok": True, "errcode": 0, "coupon_id": cid, "name": name, "status": 1, "message": f"优惠券「{name}」已创建（coupon_id={cid}）"}
+
+    async def list_coupons(self, status: int = 2, page: int = 1, page_size: int = 20) -> dict[str, Any]:
+        limit = max(1, min(int(page_size or 20), 50))
+        raw = await self._post_api_raw(
+            "/channels/ec/coupon/get_list",
+            {"status": int(status), "page": max(1, int(page)), "page_size": limit, "page_ctx": ""},
+        )
+        ec = int(raw.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "errmsg": self._explain_product_error(ec, str(raw.get("errmsg") or "")), "coupons": []}
+        id_items = raw.get("coupons") or []
+
+        async def _fetch_coupon(cid: str) -> dict[str, Any]:
+            det = await self._post_api_raw("/channels/ec/coupon/get", {"coupon_id": cid})
+            c = det.get("coupon") or {}
+            if not c:
+                return {"coupon_id": cid, "status": int(status)}
+            cinfo = c.get("coupon_info") or {}
+            st = int(c.get("status", status) or 0)
+            return {
+                "coupon_id": str(c.get("coupon_id") or cid),
+                "name": str(cinfo.get("name") or ""),
+                "type": int(c.get("type", 0) or 0),
+                "status": st,
+                "status_text": self.COUPON_STATUS_MAP.get(st, f"状态:{st}"),
+                "discount_info": cinfo.get("discount_info") or {},
+                "stock_info": c.get("stock_info") or {},
+                "receive_info": cinfo.get("receive_info") or {},
+            }
+
+        cids = [str(x.get("coupon_id") or "") for x in id_items[:15] if isinstance(x, dict) and x.get("coupon_id")]
+        coupons = await asyncio.gather(*(_fetch_coupon(cid) for cid in cids)) if cids else []
+        return {"ok": True, "errcode": 0, "total_num": int(raw.get("total_num", len(coupons)) or 0), "coupons": list(coupons)}
+
+    async def update_coupon_status(self, coupon_id: str, status: int) -> dict[str, Any]:
+        cid = str(coupon_id).strip()
+        st = int(status)
+        if not cid or st not in (2, 4, 5):
+            return {"ok": False, "errcode": -1, "errmsg": "coupon_id 不能为空，status 仅支持 2(生效)/4(作废)/5(删除)"}
+        res = await self._post_api_raw("/channels/ec/coupon/update_status", {"coupon_id": cid, "status": st})
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or ""))}
+        return {"ok": True, "errcode": 0, "coupon_id": cid, "status": st, "status_text": self.COUPON_STATUS_MAP.get(st, str(st))}
+
+    async def create_flash_sale(self, payload: dict[str, Any]) -> dict[str, Any]:
+        body = dict(payload or {})
+        res = await self._post_api_raw("/channels/ec/product/limiteddiscounttask/add", body)
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or ""))}
+        tid = str(res.get("task_id") or "")
+        return {"ok": True, "errcode": 0, "task_id": tid, "product_id": str(body.get("product_id") or ""), "message": f"限时抢购任务已创建（task_id={tid}）"}
+
+    async def list_flash_sales(self, status: int | None = None, page_size: int = 20) -> dict[str, Any]:
+        body: dict[str, Any] = {"page_size": max(1, min(int(page_size or 20), 50))}
+        if status is not None:
+            body["status"] = int(status)
+        res = await self._post_api_raw("/channels/ec/product/limiteddiscounttask/list/get", body)
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or "")), "tasks": []}
+        tasks = list(res.get("limited_discount_tasks") or [])
+        return {"ok": True, "errcode": 0, "total_num": int(res.get("total_num", len(tasks)) or 0), "tasks": tasks}
+
+    async def stop_flash_sale(self, task_id: str) -> dict[str, Any]:
+        tid = str(task_id).strip()
+        if not tid:
+            return {"ok": False, "errcode": -1, "errmsg": "缺少 task_id"}
+        res = await self._post_api_raw("/channels/ec/product/limiteddiscounttask/stop", {"task_id": tid})
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or ""))}
+        return {"ok": True, "errcode": 0, "task_id": tid, "message": f"限时抢购任务 {tid} 已提前停止"}
+
+    async def list_merchant_orders(
+        self, status: int | None = 20, *, days: int = 7, page_size: int = 30
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        lookback = max(1, min(int(days or 7), 7))
+        body: dict[str, Any] = {
+            "create_time_range": {"start_time": now - lookback * 86400, "end_time": now},
+            "page_size": max(1, min(int(page_size or 30), 50)),
+            "next_key": "",
+        }
+        if status is not None:
+            body["status"] = int(status)
+        raw = await self._post_api_raw("/channels/ec/order/list/get", body)
+        ec = int(raw.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "errmsg": self._explain_product_error(ec, str(raw.get("errmsg") or "")), "orders": []}
+        order_ids = [str(oid) for oid in (raw.get("order_id_list") or [])[:20]]
+
+        async def _fetch_order(oid: str) -> dict[str, Any] | None:
+            try:
+                det = await self._post_api_raw("/channels/ec/order/get", {"order_id": oid})
+                o = det.get("order") or {}
+                if not o:
+                    return None
+                norm = self._normalize_order(o)
+                detail = o.get("order_detail") or {}
+                delivery_info = detail.get("delivery_info") or {}
+                ext_info = detail.get("ext_info") or {}
+                norm["pay_time"] = int(detail.get("pay_info", {}).get("pay_time", 0) or 0)
+                norm["merchant_notes"] = str(ext_info.get("merchant_notes") or "")
+                norm["deliver_method"] = int(delivery_info.get("deliver_method", 0) or 0)
+                norm["product_infos"] = [
+                    {
+                        "product_id": str(p.get("product_id") or ""),
+                        "sku_id": str(p.get("sku_id") or ""),
+                        "title": str(p.get("title") or ""),
+                        "sku_cnt": int(p.get("sku_cnt", 1) or 1),
+                        "sale_price_yuan": round(int(p.get("sale_price", 0) or 0) / 100.0, 2),
+                    }
+                    for p in (detail.get("product_infos") or [])
+                ]
+                return norm
+            except Exception:
+                return {"order_id": oid, "status_code": status or 0}
+
+        fetched = await asyncio.gather(*(_fetch_order(oid) for oid in order_ids)) if order_ids else []
+        orders = [o for o in fetched if o is not None]
+        return {"ok": True, "errcode": 0, "count": len(orders), "orders": orders}
+
+    async def list_delivery_companies(self, ewaybill_only: bool = False) -> list[dict[str, Any]]:
+        now = time.time()
+        if not ewaybill_only and self._delivery_companies_cache and now - self._delivery_companies_cache[0] < 3600.0:
+            return list(self._delivery_companies_cache[1])
+        res = await self._post_api_raw(
+            "/channels/ec/order/deliverycompanylist/new/get",
+            {"ewaybill_only": bool(ewaybill_only)},
+        )
+        items = list(res.get("company_list") or [])
+        if not ewaybill_only and items:
+            self._delivery_companies_cache = (now, items)
+        return items
+
+    async def _resolve_delivery_id(self, courier_input: str) -> str:
+        raw = (courier_input or "").strip()
+        if not raw:
+            return "OTHER"
+        alias = self._COURIER_ALIAS_MAP.get(raw.lower()) or self._COURIER_ALIAS_MAP.get(raw)
+        if alias:
+            return alias
+        companies = await self.list_delivery_companies(ewaybill_only=False)
+        for c in companies:
+            did = str(c.get("delivery_id") or "")
+            dname = str(c.get("delivery_name") or "")
+            if raw.upper() == did.upper() or raw in dname:
+                return did
+        return raw.upper() if raw.isascii() else "OTHER"
+
+    async def ship_order(
+        self,
+        order_id: str,
+        *,
+        deliver_type: int = 1,
+        delivery_id: str = "",
+        waybill_id: str = "",
+        product_infos: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        oid = str(order_id).strip()
+        dt = int(deliver_type)
+        if not oid:
+            return {"ok": False, "errcode": -1, "errmsg": "缺少 order_id"}
+        if dt == 1 and not str(waybill_id or "").strip():
+            return {"ok": False, "errcode": -1, "errmsg": "快递发货（deliver_type=1）必须提供快递单号 waybill_id"}
+
+        p_infos = list(product_infos or [])
+        if not p_infos:
+            det = await self._post_api_raw("/channels/ec/order/get", {"order_id": oid})
+            raw_prods = ((det.get("order") or {}).get("order_detail") or {}).get("product_infos") or []
+            p_infos = [
+                {
+                    "product_id": str(p.get("product_id") or ""),
+                    "sku_id": str(p.get("sku_id") or ""),
+                    "product_cnt": int(p.get("sku_cnt", 1) or 1),
+                }
+                for p in raw_prods
+                if p.get("product_id") and p.get("sku_id")
+            ]
+        if not p_infos:
+            return {"ok": False, "errcode": -1, "errmsg": f"未在订单 {oid} 中提取到可发货商品明细"}
+
+        pkg: dict[str, Any] = {"deliver_type": dt, "product_infos": p_infos}
+        if dt == 1:
+            resolved_did = await self._resolve_delivery_id(delivery_id)
+            pkg["delivery_id"] = resolved_did
+            pkg["waybill_id"] = str(waybill_id).strip()
+
+        res = await self._post_api_raw(
+            "/channels/ec/order/delivery/send",
+            {"order_id": oid, "delivery_list": [pkg]},
+        )
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or ""))}
+        return {"ok": True, "errcode": 0, "order_id": oid, "deliver_type": dt, "delivery_id": pkg.get("delivery_id", ""), "waybill_id": pkg.get("waybill_id", ""), "message": f"订单 {oid} 已完成发货"}
+
+    async def update_order_merchant_notes(
+        self, order_id: str, merchant_notes: str, *, tag_color: int | None = None
+    ) -> dict[str, Any]:
+        oid = str(order_id).strip()
+        notes = str(merchant_notes or "").strip()
+        if not oid or not notes:
+            return {"ok": False, "errcode": -1, "errmsg": "order_id 与 merchant_notes 均不能为空"}
+        body: dict[str, Any] = {"order_id": oid, "merchant_notes": notes}
+        if tag_color is not None and int(tag_color) in (0, 1, 2, 3, 4):
+            body["merchant_notes_tag_color"] = int(tag_color)
+        res = await self._post_api_raw("/channels/ec/order/merchantnotes/update", body)
+        ec = int(res.get("errcode", 0) or 0)
+        if ec != 0:
+            return {"ok": False, "errcode": ec, "errmsg": self._explain_product_error(ec, str(res.get("errmsg") or ""))}
+        return {"ok": True, "errcode": 0, "order_id": oid, "merchant_notes": notes, "message": f"订单 {oid} 商家备注已更新"}
 
     async def get_product_stock(self, product_id: str) -> dict[str, Any]:
         pid_str = str(product_id)

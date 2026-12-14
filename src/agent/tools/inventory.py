@@ -6,6 +6,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from src.agent.compliance import ProductComplianceChecker
+from src.agent.margin_guard import MarginGuardrail
 from src.agent.permissions import PermissionLevel, ToolDomain
 from src.agent.product_kb_sync import remove_product_from_rag, sync_product_to_rag
 from src.agent.state import BuyerRuntimeContext
@@ -128,6 +129,7 @@ def register_inventory_tools(
     registry: ToolRegistry,
     adapter: ChannelAdapter,
     rag: LocalKnowledgeRAG | None = None,
+    margin_guard: MarginGuardrail | None = None,
 ) -> None:
     """
     商家商品与库存管理域工具（严格限定 allowed_roles=("staff", "admin")，对买家 buyer 彻底不可见且禁止调用）。
@@ -453,6 +455,11 @@ def register_inventory_tools(
                 "errmsg": "改品前合规质检未通过，请按 issues[].suggestion 修改后重试",
             }
 
+        if margin_guard is not None and skus_for_check:
+            mres = margin_guard.check_skus_patch(pid, skus_for_check)
+            if mres.get("blocked"):
+                return {"ok": False, "margin_blocked": True, **mres}
+
         listing_val = int(args.get("listing", 1))
         res = await adapter.update_product(pid, patch, listing=listing_val)
         if res.get("ok"):
@@ -479,6 +486,10 @@ def register_inventory_tools(
             if not isinstance(skus_parsed, list):
                 return {"ok": False, "errmsg": "skus_patch_json 必须是 JSON 数组"}
             patch["skus_patch"] = skus_parsed
+            if margin_guard is not None:
+                mres = margin_guard.check_skus_patch(pid, skus_parsed)
+                if mres.get("blocked"):
+                    return {"ok": False, "margin_blocked": True, **mres}
         res = await adapter.update_product_auditfree(pid, patch)
         if res.get("ok") and rag is not None:
             detail = await adapter.get_product_detail(pid, data_type=3)

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from src.agent import ALLOWED_MEMORY_SLOTS, CardPayload, LangGraphEcomAgent
 from src.agent.compliance import ProductComplianceChecker
+from src.agent.margin_guard import MarginGuardrail
 from src.agent.product_kb_sync import remove_product_from_rag, sync_product_to_rag
 from src.agent.sandbox import redact_pii_obj, redact_pii_text
 from src.channels.base import ChannelAdapter
@@ -24,6 +25,7 @@ from src.channels.wechat_shop import WeChatShopAdapter
 from src.config import BASE_DIR, settings
 from src.feishu_bot import FeishuAppBot
 from src.notifier import StaffNotifier
+from src.ops_scheduler import OpsScheduler
 from src.orchestrator import SessionOrchestrator
 from src.rag import (
     EmbeddingProvider,
@@ -105,11 +107,20 @@ notifier = StaffNotifier(
     alert_webhook_secret=settings.alert_webhook_secret,
     feishu_bot=feishu_bot,
 )
+margin_guard = MarginGuardrail(storage, default_min_margin_pct=settings.default_min_margin_pct)
+ops_scheduler = OpsScheduler(
+    storage=storage,
+    adapter=adapter,
+    notifier=notifier,
+    settings=settings,
+)
 agent = LangGraphEcomAgent(
     adapter,
     settings=settings,
     rag=rag,
+    storage=storage,
     budget_checker=_is_daily_budget_exceeded,
+    ops_scheduler=ops_scheduler,
 )
 orchestrator = SessionOrchestrator(
     storage=storage,
@@ -137,16 +148,18 @@ feishu_bot._staff_reset_executor = _feishu_staff_reset
 async def lifespan(_app: FastAPI):
     await agent.startup()
     await feishu_bot.startup()
+    await ops_scheduler.startup()
     try:
         yield
     finally:
+        await ops_scheduler.shutdown()
         await feishu_bot.shutdown()
         await agent.shutdown()
 
 
 app = FastAPI(
     title="微信小店智能客服 Agent (LangGraph v1.x)",
-    version="0.8.0",
+    version="0.9.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.enable_api_docs else None,
     redoc_url="/redoc" if settings.enable_api_docs else None,
@@ -481,7 +494,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "0.8.0",
+        "version": "0.9.0",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,
@@ -1351,6 +1364,10 @@ async def staff_update_product_api(product_id: str, req: StaffProductUpdateReque
             status_code=400,
             detail={"errmsg": "改品前合规质检未通过", "issues": report.to_dict()["issues"]},
         )
+    if isinstance(p.get("skus_patch"), list):
+        mres = margin_guard.check_skus_patch(product_id, p["skus_patch"])
+        if mres.get("blocked"):
+            raise HTTPException(status_code=400, detail=mres)
     res = await adapter.update_product(product_id, p, listing=req.listing)
     storage.add_event("staff_product_updated", "web_admin", {"product_id": product_id, "ok": res.get("ok"), "listing": req.listing})
     if not res.get("ok"):
@@ -1363,7 +1380,12 @@ async def staff_update_product_api(product_id: str, req: StaffProductUpdateReque
 
 @app.post("/api/staff/products/{product_id}/auditfree", dependencies=[Depends(require_admin_access)])
 async def staff_auditfree_product_api(product_id: str, req: StaffProductAuditfreeRequest) -> dict[str, Any]:
-    res = await adapter.update_product_auditfree(product_id, req.patch)
+    p = req.patch or {}
+    if isinstance(p.get("skus_patch"), list):
+        mres = margin_guard.check_skus_patch(product_id, p["skus_patch"])
+        if mres.get("blocked"):
+            raise HTTPException(status_code=400, detail=mres)
+    res = await adapter.update_product_auditfree(product_id, p)
     storage.add_event("staff_product_auditfree", "web_admin", {"product_id": product_id, "ok": res.get("ok")})
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "免审更新失败"))
@@ -1429,3 +1451,179 @@ async def staff_assistant_chat_api(req: StaffAssistantChatRequest) -> dict[str, 
 @app.post("/api/staff/assistant/reset", dependencies=[Depends(require_admin_access)])
 async def staff_assistant_reset_api(req: StaffAssistantResetRequest) -> dict[str, Any]:
     return orchestrator.reset_staff_ops(staff_id=req.staff_id, clear_images=req.clear_images)
+
+
+# ---- v0.9.0 SKU 成本毛利底线、优惠券/限时抢购营销与订单履约巡检 API ----
+
+
+class StaffSkuCostRequest(BaseModel):
+    product_id: str = Field(..., max_length=64)
+    sku_id: str = Field(default="", max_length=64)
+    cost_yuan: float = Field(..., ge=0.0, le=1000000.0)
+    min_margin_pct: float = Field(default=15.0, ge=0.0, lt=99.0)
+    note: str = Field(default="", max_length=200)
+
+
+class StaffCouponCreateRequest(BaseModel):
+    payload: dict[str, Any] = Field(default_factory=dict)
+    auto_publish: bool = Field(default=True)
+
+
+class StaffCouponStatusRequest(BaseModel):
+    status: int = Field(..., ge=2, le=5)
+
+
+class StaffFlashSaleCreateRequest(BaseModel):
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class StaffShipOrderRequest(BaseModel):
+    deliver_type: int = Field(default=1, ge=1, le=3)
+    delivery_id: str = Field(default="", max_length=64)
+    waybill_id: str = Field(default="", max_length=64)
+    product_infos: list[dict[str, Any]] | None = None
+
+
+class StaffOrderNoteRequest(BaseModel):
+    merchant_notes: str = Field(..., min_length=1, max_length=500)
+    tag_color: int | None = Field(default=None, ge=0, le=4)
+
+
+class StaffOpsPatrolRequest(BaseModel):
+    notify: bool = Field(default=False)
+
+
+@app.get("/api/staff/costs", dependencies=[Depends(require_admin_access)])
+async def staff_list_costs_api(product_id: str = Query(default="")) -> dict[str, Any]:
+    items = storage.list_sku_costs(product_id)
+    return {"status": "ok", "count": len(items), "costs": items}
+
+
+@app.post("/api/staff/costs", dependencies=[Depends(require_admin_access)])
+async def staff_upsert_cost_api(req: StaffSkuCostRequest) -> dict[str, Any]:
+    try:
+        rec = storage.upsert_sku_cost(
+            req.product_id,
+            req.cost_yuan,
+            sku_id=req.sku_id,
+            min_margin_pct=req.min_margin_pct,
+            note=req.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ok", "cost": rec}
+
+
+@app.delete("/api/staff/costs", dependencies=[Depends(require_admin_access)])
+async def staff_delete_cost_api(product_id: str = Query(...), sku_id: str = Query(default="")) -> dict[str, Any]:
+    deleted = storage.delete_sku_cost(product_id, sku_id)
+    return {"status": "ok", "deleted": deleted}
+
+
+@app.get("/api/staff/coupons", dependencies=[Depends(require_admin_access)])
+async def staff_list_coupons_api(status: int = Query(default=2), page_size: int = Query(default=20, ge=1, le=50)) -> dict[str, Any]:
+    return await adapter.list_coupons(status=status, page_size=page_size)
+
+
+@app.post("/api/staff/coupons", dependencies=[Depends(require_admin_access)])
+async def staff_create_coupon_api(req: StaffCouponCreateRequest) -> dict[str, Any]:
+    p = req.payload or {}
+    ctype = int(p.get("type", 102) or 102)
+    d_info = p.get("discount_info") or {}
+    d_cond = d_info.get("discount_condition") or {}
+    fee_yuan = float(d_info.get("discount_fee", 0) or 0) / 100.0
+    rate = float(d_info.get("discount_num", 10000) or 10000) / 10000.0
+    thresh_yuan = float(d_cond.get("product_price", 0) or 0) / 100.0
+    pids = [str(x) for x in (d_cond.get("product_ids") or []) if str(x)]
+    price_map: dict[str, float] = {}
+    if pids:
+        for pid in pids:
+            det = await adapter.get_product_detail(pid, data_type=1)
+            if det:
+                price_map[pid] = float(det.get("price_yuan", det.get("price", 0.0)) or 0.0)
+    else:
+        for prod in await adapter.list_products(status=5, page_size=30):
+            if prod.get("product_id"):
+                price_map[str(prod["product_id"])] = float(prod.get("price_yuan", prod.get("price", 0.0)) or 0.0)
+    mres = margin_guard.check_coupon_discount(
+        price_map, coupon_type=ctype, discount_fee_yuan=fee_yuan, discount_rate=rate, threshold_yuan=thresh_yuan
+    )
+    if mres.get("blocked"):
+        raise HTTPException(status_code=400, detail=mres)
+
+    res = await adapter.create_coupon(p)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "创建优惠券失败"))
+    if req.auto_publish and res.get("coupon_id"):
+        pub = await adapter.update_coupon_status(res["coupon_id"], 2)
+        res["published"] = bool(pub.get("ok"))
+    return res
+
+
+@app.post("/api/staff/coupons/{coupon_id}/status", dependencies=[Depends(require_admin_access)])
+async def staff_update_coupon_status_api(coupon_id: str, req: StaffCouponStatusRequest) -> dict[str, Any]:
+    res = await adapter.update_coupon_status(coupon_id, req.status)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "更新优惠券状态失败"))
+    return res
+
+
+@app.get("/api/staff/flash-sales", dependencies=[Depends(require_admin_access)])
+async def staff_list_flash_sales_api(status: int | None = Query(default=None), page_size: int = Query(default=20, ge=1, le=50)) -> dict[str, Any]:
+    return await adapter.list_flash_sales(status=status, page_size=page_size)
+
+
+@app.post("/api/staff/flash-sales", dependencies=[Depends(require_admin_access)])
+async def staff_create_flash_sale_api(req: StaffFlashSaleCreateRequest) -> dict[str, Any]:
+    p = req.payload or {}
+    pid = str(p.get("product_id") or "").strip()
+    skus = p.get("limited_discount_skus") or []
+    if pid and isinstance(skus, list):
+        mres = margin_guard.check_skus_patch(pid, skus)
+        if mres.get("blocked"):
+            raise HTTPException(status_code=400, detail=mres)
+    res = await adapter.create_flash_sale(p)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "创建限时抢购失败"))
+    return res
+
+
+@app.post("/api/staff/flash-sales/{task_id}/stop", dependencies=[Depends(require_admin_access)])
+async def staff_stop_flash_sale_api(task_id: str) -> dict[str, Any]:
+    res = await adapter.stop_flash_sale(task_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "停止限时抢购失败"))
+    return res
+
+
+@app.get("/api/staff/orders/pending", dependencies=[Depends(require_admin_access)])
+async def staff_list_pending_orders_api(status: int = Query(default=20), days: int = Query(default=7, ge=1, le=7)) -> dict[str, Any]:
+    return await adapter.list_merchant_orders(status=status, days=days)
+
+
+@app.post("/api/staff/orders/{order_id}/ship", dependencies=[Depends(require_admin_access)])
+async def staff_ship_order_api(order_id: str, req: StaffShipOrderRequest) -> dict[str, Any]:
+    res = await adapter.ship_order(
+        order_id,
+        deliver_type=req.deliver_type,
+        delivery_id=req.delivery_id,
+        waybill_id=req.waybill_id,
+        product_infos=req.product_infos,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "订单发货失败"))
+    return res
+
+
+@app.post("/api/staff/orders/{order_id}/note", dependencies=[Depends(require_admin_access)])
+async def staff_update_order_note_api(order_id: str, req: StaffOrderNoteRequest) -> dict[str, Any]:
+    res = await adapter.update_order_merchant_notes(order_id, req.merchant_notes, tag_color=req.tag_color)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "更新订单备注失败"))
+    return res
+
+
+@app.post("/api/staff/ops/patrol", dependencies=[Depends(require_admin_access)])
+async def staff_run_ops_patrol_api(req: StaffOpsPatrolRequest | None = Body(default=None)) -> dict[str, Any]:
+    notify = bool(req.notify) if req else False
+    return await ops_scheduler.run_ops_patrol(notify=notify)

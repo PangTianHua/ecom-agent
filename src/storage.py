@@ -134,6 +134,16 @@ class Storage:
                     buyer_id TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS sku_costs (
+                    product_id TEXT NOT NULL,
+                    sku_id TEXT NOT NULL DEFAULT '',
+                    cost_yuan REAL NOT NULL,
+                    min_margin_pct REAL NOT NULL DEFAULT 15.0,
+                    note TEXT DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (product_id, sku_id)
+                );
                 """
             )
             # 兼容已有老库：无损增量迁移新增列
@@ -952,3 +962,87 @@ class Storage:
                 "CANCELLED": bookings_map.get("CANCELLED", 0),
             },
         }
+
+    # ---------------- SKU 成本与最低毛利底线表 ----------------
+
+    def upsert_sku_cost(
+        self,
+        product_id: str,
+        cost_yuan: float,
+        *,
+        sku_id: str = "",
+        min_margin_pct: float = 15.0,
+        note: str = "",
+    ) -> dict[str, Any]:
+        pid = str(product_id or "").strip()
+        sid = str(sku_id or "").strip()
+        cost = float(cost_yuan)
+        margin = float(min_margin_pct)
+        if not pid:
+            raise ValueError("product_id 不能为空")
+        if cost < 0:
+            raise ValueError("cost_yuan 不能为负数")
+        if not (0.0 <= margin < 99.0):
+            raise ValueError("min_margin_pct 必须在 [0, 99) 范围内")
+        ts = now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO sku_costs (product_id, sku_id, cost_yuan, min_margin_pct, note, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(product_id, sku_id) DO UPDATE SET
+                    cost_yuan = excluded.cost_yuan,
+                    min_margin_pct = excluded.min_margin_pct,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at
+                """,
+                (pid, sid, round(cost, 2), round(margin, 2), str(note or "").strip()[:200], ts),
+            )
+            row = conn.execute(
+                "SELECT * FROM sku_costs WHERE product_id = ? AND sku_id = ?",
+                (pid, sid),
+            ).fetchone()
+        return dict(row)
+
+    def get_sku_cost(self, product_id: str, sku_id: str = "") -> dict[str, Any] | None:
+        pid = str(product_id or "").strip()
+        sid = str(sku_id or "").strip()
+        if not pid:
+            return None
+        with self._conn() as conn:
+            if sid:
+                row = conn.execute(
+                    "SELECT * FROM sku_costs WHERE product_id = ? AND sku_id = ?",
+                    (pid, sid),
+                ).fetchone()
+                if row:
+                    return dict(row)
+            row = conn.execute(
+                "SELECT * FROM sku_costs WHERE product_id = ? AND sku_id = ''",
+                (pid,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_sku_costs(self, product_id: str = "") -> list[dict[str, Any]]:
+        pid = str(product_id or "").strip()
+        with self._conn() as conn:
+            if pid:
+                rows = conn.execute(
+                    "SELECT * FROM sku_costs WHERE product_id = ? ORDER BY sku_id ASC",
+                    (pid,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM sku_costs ORDER BY updated_at DESC, product_id ASC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_sku_cost(self, product_id: str, sku_id: str = "") -> bool:
+        pid = str(product_id or "").strip()
+        sid = str(sku_id or "").strip()
+        with self._conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM sku_costs WHERE product_id = ? AND sku_id = ?",
+                (pid, sid),
+            )
+            return cur.rowcount > 0

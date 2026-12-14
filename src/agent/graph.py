@@ -111,9 +111,11 @@ class LangGraphEcomAgent:
         settings: Settings | None = None,
         rag: LocalKnowledgeRAG | None = None,
         *,
+        storage: Any = None,
         memory_store: SqliteMemoryStore | None = None,
         budget_checker: Callable[[], bool] | None = None,
         checkpoints_db_path: Path | None = None,
+        ops_scheduler: Any = None,
     ) -> None:
         self.adapter = adapter
         self.settings = settings
@@ -136,6 +138,9 @@ class LangGraphEcomAgent:
             adapter=adapter,
             rag=rag,
             auto_refund_limit=self.auto_refund_limit,
+            storage=storage,
+            default_min_margin_pct=settings.default_min_margin_pct if settings else 15.0,
+            ops_scheduler=ops_scheduler,
         )
 
         if memory_store is not None:
