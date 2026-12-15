@@ -2,7 +2,7 @@ import json
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -158,6 +158,17 @@ class Storage:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_product_audit_pid_id ON product_audit_records(product_id, id DESC);
+
+                CREATE TABLE IF NOT EXISTS feishu_ops_alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    feishu_msg_id TEXT DEFAULT '',
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    extra_json TEXT DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_feishu_ops_alerts_mid ON feishu_ops_alerts(feishu_msg_id);
                 """
             )
             # 兼容已有老库：无损增量迁移新增列
@@ -1142,3 +1153,59 @@ class Storage:
                 (pid,),
             )
             return int(cur.rowcount or 0)
+
+    # ---------------- 飞书运营预警卡片台账 (v1.0.2) ----------------
+
+    @staticmethod
+    def _format_feishu_ops_alert_row(item: dict[str, Any]) -> dict[str, Any]:
+        try:
+            item["extra"] = json.loads(item.pop("extra_json", "{}") or "{}")
+        except Exception:
+            item["extra"] = {}
+        return item
+
+    def add_feishu_ops_alert(
+        self,
+        feishu_msg_id: str,
+        kind: str,
+        title: str,
+        body: str,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        ts = now_iso()
+        mid = str(feishu_msg_id or "").strip()
+        extra_json = json.dumps(extra or {}, ensure_ascii=False)
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO feishu_ops_alerts (feishu_msg_id, kind, title, body, extra_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (mid, str(kind or "ops_alert"), str(title or ""), str(body or ""), extra_json, ts),
+            )
+            conn.execute(
+                "DELETE FROM feishu_ops_alerts WHERE id NOT IN (SELECT id FROM feishu_ops_alerts ORDER BY id DESC LIMIT 100)"
+            )
+            row = conn.execute("SELECT * FROM feishu_ops_alerts WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return self._format_feishu_ops_alert_row(dict(row)) if row else {}
+
+    def get_feishu_ops_alert_by_msg_id(self, feishu_msg_id: str) -> dict[str, Any] | None:
+        mid = str(feishu_msg_id or "").strip()
+        if not mid:
+            return None
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM feishu_ops_alerts WHERE feishu_msg_id = ? ORDER BY id DESC LIMIT 1",
+                (mid,),
+            ).fetchone()
+        return self._format_feishu_ops_alert_row(dict(row)) if row else None
+
+    def list_recent_feishu_ops_alerts(self, limit: int = 5, max_age_hours: float = 24.0) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit or 5), 50))
+        cutoff = (datetime.now() - timedelta(hours=max(0.1, float(max_age_hours)))).strftime("%Y-%m-%d %H:%M:%S")
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM feishu_ops_alerts WHERE created_at >= ? ORDER BY id DESC LIMIT ?",
+                (cutoff, lim),
+            ).fetchall()
+        return [self._format_feishu_ops_alert_row(dict(r)) for r in rows]

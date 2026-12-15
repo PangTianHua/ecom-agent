@@ -901,8 +901,9 @@ class SessionOrchestrator:
         *,
         staff_id: str = "admin",
         channel: str = "web_admin",
+        quoted_alert: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """商家管理员自然语言运营通道（支持商品查询、一步上下架、多轮补全追问新建发布商品）"""
+        """商家管理员自然语言运营通道（支持商品查询、一步上下架、多轮补全追问新建发布商品、飞书预警卡片上下文注入）"""
         sid = (staff_id or "admin").strip()
         actor_key = f"staff_ops:{sid}"
         async with self._get_lock(actor_key):
@@ -917,10 +918,34 @@ class SessionOrchestrator:
                 trace_id=uuid.uuid4().hex[:12],
                 staged_images=tuple(staged),
             )
+            raw_text = text.strip()
+            effective_text = raw_text
+            if quoted_alert:
+                q_title = str(quoted_alert.get("title") or "").strip()
+                q_body = str(quoted_alert.get("body") or "").strip()[:900]
+                effective_text = (
+                    f"【管理员引用的飞书预警卡片】\n标题：{q_title}\n内容：{q_body}\n\n"
+                    f"【管理员指令】{raw_text}"
+                )
+            elif channel == "feishu":
+                recent_alerts = self.storage.list_recent_feishu_ops_alerts(limit=3, max_age_hours=24.0)
+                chosen = next((a for a in recent_alerts if a.get("kind") == "ops_alert"), None) or (
+                    recent_alerts[0] if recent_alerts else None
+                )
+                if chosen:
+                    c_time = str(chosen.get("created_at") or "")
+                    c_title = str(chosen.get("title") or "").strip()
+                    c_body = str(chosen.get("body") or "").strip()[:700]
+                    effective_text = (
+                        f"【系统最近推送给管理员的飞书预警（供指代消解，如「这些警告/它们」）】\n"
+                        f"时间：{c_time}｜标题：{c_title}\n{c_body}\n\n"
+                        f"【管理员指令】{raw_text}"
+                    )
+
             t0 = time.perf_counter()
             result = await self.agent.invoke_turn(
                 thread_id=thread_id,
-                user_text=text.strip(),
+                user_text=effective_text,
                 ctx=ctx,
             )
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)

@@ -142,7 +142,7 @@ orchestrator = SessionOrchestrator(
 feishu_bot._approval_executor = orchestrator.staff_decide_approval
 feishu_bot._reply_executor = orchestrator.staff_reply
 feishu_bot._state_executor = orchestrator.staff_set_state
-feishu_bot._staff_ops_executor = lambda sid, txt: orchestrator.handle_staff_ops_message(txt, staff_id=sid, channel="feishu")
+feishu_bot._staff_ops_executor = lambda sid, txt, qa=None: orchestrator.handle_staff_ops_message(txt, staff_id=sid, channel="feishu", quoted_alert=qa)
 feishu_bot._staff_image_executor = lambda img_b, fname, sid: orchestrator.upload_staff_product_image(img_b, filename=fname, staff_id=sid)
 
 
@@ -168,7 +168,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="微信小店智能客服 Agent (LangGraph v1.x)",
-    version="1.0.1",
+    version="1.0.2",
     lifespan=lifespan,
     docs_url="/docs" if settings.enable_api_docs else None,
     redoc_url="/redoc" if settings.enable_api_docs else None,
@@ -503,7 +503,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "1.0.1",
+        "version": "1.0.2",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,
@@ -1672,6 +1672,33 @@ async def staff_update_order_note_api(order_id: str, req: StaffOrderNoteRequest)
 async def staff_run_ops_patrol_api(req: StaffOpsPatrolRequest | None = Body(default=None)) -> dict[str, Any]:
     notify = bool(req.notify) if req else False
     return await ops_scheduler.run_ops_patrol(notify=notify)
+
+
+class StaffPatrolMuteRequest(BaseModel):
+    product_id: str = Field(..., min_length=1, max_length=64)
+    reason: str = Field(default="", max_length=200)
+
+
+@app.get("/api/staff/ops/muted-alerts", dependencies=[Depends(require_admin_access)])
+async def staff_list_muted_alerts_api() -> dict[str, Any]:
+    muted = OpsScheduler.get_muted_patrol_products(storage)
+    return {"status": "ok", "count": len(muted), "muted": list(muted.values())}
+
+
+@app.post("/api/staff/ops/muted-alerts", dependencies=[Depends(require_admin_access)])
+async def staff_mute_alert_api(req: StaffPatrolMuteRequest) -> dict[str, Any]:
+    res = OpsScheduler.mute_patrol_product(storage, req.product_id, req.reason)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "静音预警失败"))
+    return {"status": "ok", **res}
+
+
+@app.delete("/api/staff/ops/muted-alerts/{product_id}", dependencies=[Depends(require_admin_access)])
+async def staff_unmute_alert_api(product_id: str) -> dict[str, Any]:
+    res = OpsScheduler.unmute_patrol_product(storage, product_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "恢复预警失败"))
+    return {"status": "ok", **res}
 
 
 # ---- v1.0.0 BI 经营大脑、罗盘数据、资金与只读 SQL API ----

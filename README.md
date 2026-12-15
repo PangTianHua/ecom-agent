@@ -1,6 +1,6 @@
 # E-Commerce Customer Service & Merchant Ops AI Agent（微信小店智能客服与商家运营 Agent）
 
-面向真实中国电商生产场景的 **LangGraph v1.x 智能客服与商家运营 AI Agent 系统**（当前版本 **`v1.0.1`**），已实测打通 **微信小店官方自研 OpenAPI（AES-256-CBC 安全模式 + 商品全生命周期 + 审核失败诊断整改闭环 + 优惠券/抢购营销 + 订单履约 + 电商罗盘/资金 BI）+ LangGraph 显式状态图编排 + MiniMax-M3 多模态与 Tool Calling 容错 + 8 层角色隔离与双层沙箱 + 本地 `Qwen3-Embedding-0.6B` ONNX 混合检索 + 飞书自研应用双向值守 + `pb-server` 无头 Docker 混合部署**。
+面向真实中国电商生产场景的 **LangGraph v1.x 智能客服与商家运营 AI Agent 系统**（当前版本 **`v1.0.2`**），已实测打通 **微信小店官方自研 OpenAPI（AES-256-CBC 安全模式 + 商品全生命周期 + 审核失败诊断整改闭环 + 优惠券/抢购营销 + 订单履约 + 电商罗盘/资金 BI）+ LangGraph 显式状态图编排 + MiniMax-M3 多模态与 Tool Calling 容错 + 8 层角色隔离与双层沙箱 + 本地 `Qwen3-Embedding-0.6B` ONNX 混合检索 + 飞书自研应用双向值守（非阻塞异步处理与预警卡片一键闭环） + `pb-server` 无头 Docker 混合部署**。
 
 ---
 
@@ -8,21 +8,21 @@
 
 | 文档 | 内容定位 |
 | :--- | :--- |
-| [ARCHITECTURE.md](./ARCHITECTURE.md) | `v1.0.1` 系统分层架构、混合部署视图与统一状态图总览 |
+| [ARCHITECTURE.md](./ARCHITECTURE.md) | `v1.0.2` 系统分层架构、混合部署视图与统一状态图总览 |
 | [AGENTS.md](./AGENTS.md) | 生产运维拓扑、安全隐私红线、测试基线与文档同步规范 |
 | [docs/01-业务文档.md](./docs/01-业务文档.md) | 买家客服闭环、家政预约、商家全链路运营（发品/毛利/营销/履约/BI）与主动事件推送 SOP |
-| [docs/02-技术文档.md](./docs/02-技术文档.md) | LangGraph v1.x 零弃用实现、核心模块源码解析、`Qwen3 ONNX + Gemini + BM25` RAG、飞书长连接、4 库表结构与 72 条 API 契约 |
+| [docs/02-技术文档.md](./docs/02-技术文档.md) | LangGraph v1.x 零弃用实现、核心模块源码解析、`Qwen3 ONNX + Gemini + BM25` RAG、飞书长连接、5 库/表结构与 75 条 API 契约 |
 | [docs/03-设计文档.md](./docs/03-设计文档.md) | 5-Tab 工作台与飞书体验设计、8 层角色隔离与威胁模型、长期记忆防冲突与演进路径 |
 | [docs/04-部署与运维指南.md](./docs/04-部署与运维指南.md) | 本机开发启动、全量环境变量表、微信/飞书后台配置、宿主机 ONNX 嵌入服务、Docker 混合部署与看门狗运维 |
-| [docs/05-测试与Badcase复盘.md](./docs/05-测试与Badcase复盘.md) | 59 项单测与 50 题 Eval 基准、真机 6 大场景用例、历史 22 类 Badcase 与 `v0.5.0`–`v1.0.1` 回归复盘 |
+| [docs/05-测试与Badcase复盘.md](./docs/05-测试与Badcase复盘.md) | 63 项单测与 50 题 Eval 基准、真机 6 大场景用例、历史 22 类 Badcase 与 `v0.5.0`–`v1.0.2` 回归复盘 |
 
 ---
 
-## 核心特性（`v1.0.1`）
+## 核心特性（`v1.0.2`）
 
 - **LangGraph v1.x 统一状态图编排（零弃用 API）**
   - 采用 `StateGraph(EcomGraphState, context_schema=BuyerRuntimeContext)` + `Runtime[T]` 上下文注入与 `AsyncSqliteSaver` 持久化 Checkpointer（[graph.py](./src/agent/graph.py)），支持 `/api/graph/mermaid` 实时导出图拓扑。
-  - 声明式 `ToolRegistry` 插件扩展中心（[src/agent/tools/](./src/agent/tools/)），已注册 **45 个工具（42 个启用 + 3 个预留禁用扩展位）**，统一覆盖买家客服与商家全链路运营。
+  - 声明式 `ToolRegistry` 插件扩展中心（[src/agent/tools/](./src/agent/tools/)），已注册 **46 个工具（43 个启用 + 3 个预留禁用扩展位）**，统一覆盖买家客服与商家全链路运营。
 - **8 层角色隔离与自研双层安全沙箱**
   - **L0–L5 权限引擎**（[permissions.py](./src/agent/permissions.py)）：入口 0-Token 红线硬护栏（NFKC + 零宽字符清洗）、按角色与意图最小权限裁剪、买家端工具严格隐藏 `buyer_id` 防 IDOR；`staff_*` 商品运营工具仅对 `staff/admin` 可见，公网隧道访问管理台接口强制 `403`。
   - **自研双层沙箱**（[sandbox.py](./src/agent/sandbox.py)）：`ToolSandbox`（参数清洗、超时隔离、配额与死循环拦截、写操作 60s 幂等锁、只读工具并发 `asyncio.gather`、输出 PII 脱敏）+ `SafeMathSandbox`（AST 白名单算术求值器）。
@@ -31,7 +31,8 @@
 - **飞书自研应用机器人双向值守 + 5-Tab 智能工作台**
   - 基于 `lark-oapi` WebSocket 长连接（[feishu_bot.py](./src/feishu_bot.py)），免公网回调、断线指数退避重连：支持手机端一键审批退款（`interrupt()` + `Command(resume=...)`）、引用卡片双向回复微信买家（多客户防串人拦截），以及管理员私聊发图上传微信 CDN 并用自然语言驱动 AI 发品与上下架。
   - Web 管理台（[index.html](./src/static/index.html)）提供 **5 个 Tab**：模拟买家端 / 人工接管·审批与预约 / 在线知识库管理 / 运营看板 & 手机提醒（延迟统一按秒展示） / 商品上下架 & AI 发品，并内置 `#消息编号` 一键复制排错快照。
-- **商家全链路运营闭环 + BI 经营大脑（`v0.8.0` → `v1.0.1`）**
+- **商家全链路运营闭环 + BI 经营大脑（`v0.8.0` → `v1.0.2`）**
+  - **飞书预警一键闭环处理（`v1.0.2`）**：飞书巡检/审核预警卡片落库 `feishu_ops_alerts`，支持引用或自然语言指代（“把这些警告全部解决”）自动注入预警上下文；飞书运营指令改为非阻塞异步执行（4s 进度提示 + 180s 超时 + 商家角色 20 次工具配额），并支持 `staff_manage_patrol_mute` 静音/恢复巡检预警。
   - **商品审核失败感知 → 诊断 → 整改闭环（`v1.0.1`）**：完整解析微信 `ProductSpuAudit.audit_info`（`busi_audit_info` 字段级驳回原因）持久化入 `product_audit_records`，巡检主动发现 `edit_status=3` 失败商品，融合 `getproductrestrictedinfo`/`categoryprecheck`/`category/classify` 与无品牌商标/3C 充电头合规检测（[audit_diagnoser.py](./src/agent/audit_diagnoser.py)），支持一键诊断与 `staff_update_product` 改稿重提。
   - **商品全生命周期与合规（`v0.8.0`）**：全状态商品查询、上架/下架、免审改价改库存（`auditfree`）、深合并全量改品（`product/update`）、撤回审核/删除、SKU 库存流水、`ProductComplianceChecker` 广告法/站外引流预检、商品变更自动同步客服 RAG、以及微信审核/异常下架/纠纷/售后事件秒推飞书。
   - **毛利护栏、营销与履约巡检（`v0.9.0`）**：`sku_costs` 成本台账 + `MarginGuardrail` 最低毛利硬护栏（拦截亏本改价/发券/秒杀）；优惠券 CRUD 与限时抢购；待发货订单查询、快递/虚拟发货（`delivery/send`）、商家备注（`merchantnotes/update`）；`OpsScheduler` 定时巡检超时未发货与低库存（6 小时去重）。
@@ -43,7 +44,7 @@
 
 ```text
 .
-├── app.py                          # FastAPI 网关（lifespan + /webhook/wechat + 72 条管理台/知识库/商品/营销/履约/BI API）
+├── app.py                          # FastAPI 网关（lifespan + /webhook/wechat + 75 条管理台/知识库/商品/营销/履约/BI API）
 ├── Dockerfile                      # ecom-agent 生产容器镜像（锁定 requirements.docker.txt）
 ├── docker-compose.yml              # Docker Compose 编排（ecom_agent_data 命名卷 + host.lima.internal 宿主机互通）
 ├── pyproject.toml                  # uv 依赖定义（langgraph 1.x + langchain 1.x + lark-oapi + FastAPI）
@@ -92,7 +93,7 @@
     │   ├── memory.py               # SqliteMemoryStore（长期客观槽位）+ 回合级安全裁剪器
     │   ├── fallback.py             # 确定性规则降级引擎
     │   ├── graph.py                # LangGraph StateGraph 组装与 AsyncSqliteSaver 生命周期
-    │   └── tools/                  # 声明式工具域（共 45 个工具：42 启用 + 3 禁用扩展位）
+    │   └── tools/                  # 声明式工具域（共 46 个工具：43 启用 + 3 禁用扩展位）
     ├── channels/                   # ChannelAdapter 多平台解耦层（WeChatShopAdapter + MockShopAdapter）
     └── static/index.html           # 5-Tab 智能客服与商家运营管理台
 ```

@@ -101,6 +101,12 @@ class StaffOpsPatrolArgs(BaseModel):
     notify: bool = Field(default=False, description="是否顺便推送飞书预警卡片（默认 false 仅返回巡检报告）")
 
 
+class StaffPatrolMuteArgs(BaseModel):
+    action: Literal["mute", "unmute", "list"] = Field(description="操作类型：mute(忽略该商品预警) | unmute(恢复预警) | list(查看已静音列表)")
+    product_id: str = Field(default="", description="目标商品 product_id（mute/unmute 时必填）")
+    reason: str = Field(default="管理员飞书指令静音", description="静音原因说明")
+
+
 def register_merchant_ops_tools(
     registry: ToolRegistry,
     adapter: ChannelAdapter,
@@ -311,6 +317,22 @@ def register_merchant_ops_tools(
             "orders": orders_res.get("orders", []),
         }
 
+    async def handle_patrol_mute(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
+        from src.ops_scheduler import OpsScheduler
+
+        if storage is None:
+            return {"ok": False, "errmsg": "storage 未初始化"}
+        act = str(args.get("action") or "list").strip().lower()
+        pid = str(args.get("product_id") or "").strip()
+        if act == "list":
+            muted = OpsScheduler.get_muted_patrol_products(storage)
+            return {"ok": True, "count": len(muted), "muted": list(muted.values())}
+        if act == "mute":
+            return OpsScheduler.mute_patrol_product(storage, pid, str(args.get("reason") or ""))
+        if act == "unmute":
+            return OpsScheduler.unmute_patrol_product(storage, pid)
+        return {"ok": False, "errmsg": f"不支持的 action: {act}"}
+
     tools = [
         ToolSpec("staff_set_sku_cost", "[商家专属] 设置商品/SKU 成本价与最低毛利率底线（用于拦截亏本改价与发券）。", ToolDomain.INVENTORY, PermissionLevel.L2_WRITE_AUTO, StaffSetCostArgs, handle_set_cost, ("staff", "admin"), idempotent=True, tags=("inventory", "staff_only", "merchant_ops")),
         ToolSpec("staff_list_sku_costs", "[商家专属] 查询已设置的商品/SKU 成本价与毛利底线台账。", ToolDomain.INVENTORY, PermissionLevel.L0_READ_PUBLIC, StaffListCostsArgs, handle_list_costs, ("staff", "admin"), tags=("inventory", "staff_only", "merchant_ops")),
@@ -324,6 +346,7 @@ def register_merchant_ops_tools(
         ToolSpec("staff_ship_order", "[商家专属] 执行订单发货（支持快递单号发货 deliver_type=1 或虚拟服务免物流发货 deliver_type=3）。", ToolDomain.INVENTORY, PermissionLevel.L2_WRITE_AUTO, StaffShipOrderArgs, handle_ship_order, ("staff", "admin"), idempotent=True, timeout_s=15.0, tags=("inventory", "write", "staff_only", "merchant_ops")),
         ToolSpec("staff_update_order_note", "[商家专属] 更新订单商家内部备注与标旗颜色。", ToolDomain.INVENTORY, PermissionLevel.L2_WRITE_AUTO, StaffOrderNoteArgs, handle_order_note, ("staff", "admin"), idempotent=True, tags=("inventory", "write", "staff_only", "merchant_ops")),
         ToolSpec("staff_run_ops_patrol", "[商家专属] 立即执行超时未发货订单与低库存商品巡检报告。", ToolDomain.INVENTORY, PermissionLevel.L0_READ_PUBLIC, StaffOpsPatrolArgs, handle_ops_patrol, ("staff", "admin"), timeout_s=20.0, tags=("inventory", "staff_only", "merchant_ops")),
+        ToolSpec("staff_manage_patrol_mute", "[商家专属] 忽略(mute)、恢复(unmute)或查看(list)巡检预警静音商品清单。", ToolDomain.INVENTORY, PermissionLevel.L2_WRITE_AUTO, StaffPatrolMuteArgs, handle_patrol_mute, ("staff", "admin"), idempotent=True, tags=("ops", "staff_only", "merchant_ops")),
     ]
     for spec in tools:
         registry.register(spec)

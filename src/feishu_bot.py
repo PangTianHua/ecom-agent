@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -58,7 +59,7 @@ class FeishuAppBot:
         approval_executor: Callable[[int, str, str], Any] | None = None,
         reply_executor: Callable[..., Any] | None = None,
         state_executor: Callable[..., Any] | None = None,
-        staff_ops_executor: Callable[[str, str], Any] | None = None,
+        staff_ops_executor: Callable[..., Any] | None = None,
         staff_image_executor: Callable[[bytes, str, str], Any] | None = None,
         staff_reset_executor: Callable[[str, bool], Any] | None = None,
     ) -> None:
@@ -297,6 +298,11 @@ class FeishuAppBot:
                         self.storage.link_feishu_message(sent_mid, buyer_id)
                     if kind in ("handoff", "buyer_msg"):
                         self.storage.set_setting("feishu_active_buyer_id", buyer_id)
+                if kind in ("ops_alert", "ops_ok", "ops_info"):
+                    try:
+                        self.storage.add_feishu_ops_alert(sent_mid, kind, title, body, extra)
+                    except Exception as exc:
+                        logger.warning("Persist feishu ops alert failed: %s", exc)
                 return True, 200, ""
             return False, resp.status_code, f"code={data.get('code')} {data.get('msg') or resp.text[:160]}"
         except Exception as exc:
@@ -580,11 +586,17 @@ class FeishuAppBot:
                     )
                 return
 
-            # 检查是否引用了某个买家卡片
+            # 检查是否引用了某个买家卡片或运营预警卡片
             quoted_buyer_id = (
                 self.storage.resolve_feishu_message_buyer(parent_id)
                 or self.storage.resolve_feishu_message_buyer(root_id)
             )
+            quoted_ops_alert = None
+            if not quoted_buyer_id:
+                quoted_ops_alert = (
+                    self.storage.get_feishu_ops_alert_by_msg_id(parent_id)
+                    or self.storage.get_feishu_ops_alert_by_msg_id(root_id)
+                )
 
             # 2. 主动发「绑定」 / 「重置运营」 / 「清空暂存图」
             if text in ("绑定", "重新绑定", "bind"):
@@ -810,32 +822,18 @@ class FeishuAppBot:
                 )
                 return
 
-            # 8. 其余自然语言消息：接入管理员专属「商品运营 AI 助手」（支持上下架/多轮补全发新品，绝不误发微信买家）
+            # 8. 其余自然语言消息：非阻塞派发给管理员专属「商品运营 AI 助手」（支持引用预警卡片、4 秒进度提示、180s 超时）
             if text and self._staff_ops_executor and self._main_loop:
-                fut = asyncio.run_coroutine_threadsafe(
-                    self._staff_ops_executor(open_id, text),
+                asyncio.run_coroutine_threadsafe(
+                    self._run_staff_ops_async(
+                        open_id=open_id,
+                        text=text,
+                        reply_target=reply_target,
+                        reply_type=reply_type,
+                        quoted_ops_alert=quoted_ops_alert,
+                    ),
                     self._main_loop,
                 )
-                try:
-                    ops_res = fut.result(timeout=90)
-                    reply_md = str(ops_res.get("reply") or "操作已处理完成。")
-                    tools_used = [t.get("tool", "") for t in (ops_res.get("tool_calls") or []) if t.get("tool")]
-                    footer = f"\n\n---\n工具轨迹：`{' → '.join(tools_used)}`" if tools_used else ""
-                    self._send_card_sync(
-                        receive_id=reply_target,
-                        receive_id_type=reply_type,
-                        kind="bind",
-                        title="微信小店 · AI 商品运营助手",
-                        body=reply_md + footer,
-                    )
-                except Exception as exc:
-                    self._send_card_sync(
-                        receive_id=reply_target,
-                        receive_id_type=reply_type,
-                        kind="handoff",
-                        title="AI 商品运营助手执行异常",
-                        body=f"处理指令时出现异常：`{exc}`\n（如需查看客服待办可发 `状态`）",
-                    )
                 return
 
             # 9. 未启用运营助手时的默认安全兜底：返回实时待办
@@ -848,6 +846,88 @@ class FeishuAppBot:
             )
         except Exception as exc:
             logger.warning("Feishu incoming message error: %s", exc)
+
+    async def _run_staff_ops_async(
+        self,
+        *,
+        open_id: str,
+        text: str,
+        reply_target: str,
+        reply_type: str,
+        quoted_ops_alert: dict[str, Any] | None = None,
+    ) -> None:
+        """在主事件循环中异步执行商家运营指令，4 秒未完成自动发进度提示，绝不阻塞飞书 WS 线程。"""
+        if not self._staff_ops_executor:
+            return
+
+        async def _progress_hint() -> None:
+            try:
+                await asyncio.sleep(4.0)
+                await self.send_alert_card(
+                    kind="info",
+                    title="⏳ 运营助手正在处理中…",
+                    body="已收到指令，正在盘点/执行操作，完成后自动推送结果卡片，请稍候。",
+                    receive_id=reply_target,
+                    receive_id_type=reply_type,
+                )
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                return
+
+        hint_task = asyncio.create_task(_progress_hint())
+        try:
+            accepts_three = False
+            try:
+                sig = inspect.signature(self._staff_ops_executor)
+                params = list(sig.parameters.values())
+                accepts_three = len(params) >= 3 or any(
+                    p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+                )
+            except Exception:
+                accepts_three = False
+
+            if accepts_three:
+                coro = self._staff_ops_executor(open_id, text, quoted_ops_alert)
+            else:
+                effective_txt = text
+                if quoted_ops_alert:
+                    q_title = str(quoted_ops_alert.get("title") or "").strip()
+                    q_body = str(quoted_ops_alert.get("body") or "").strip()[:700]
+                    effective_txt = (
+                        f"【管理员引用的飞书预警卡片】\n标题：{q_title}\n内容：{q_body}\n\n"
+                        f"【管理员指令】{text}"
+                    )
+                coro = self._staff_ops_executor(open_id, effective_txt)
+
+            ops_res = await asyncio.wait_for(coro, timeout=180.0)
+            hint_task.cancel()
+            reply_md = str((ops_res or {}).get("reply") or "操作已处理完成。")
+            tools_used = [
+                t.get("tool", "")
+                for t in ((ops_res or {}).get("tool_calls") or [])
+                if isinstance(t, dict) and t.get("tool")
+            ]
+            footer = f"\n\n---\n工具轨迹：`{' → '.join(tools_used)}`" if tools_used else ""
+            await self.send_alert_card(
+                kind="bind",
+                title="微信小店 · AI 商品运营助手",
+                body=reply_md + footer,
+                receive_id=reply_target,
+                receive_id_type=reply_type,
+            )
+        except Exception as exc:
+            hint_task.cancel()
+            err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            if isinstance(exc, asyncio.TimeoutError):
+                err_msg = "操作执行超过 180 秒超时（微信接口响应较慢），建议拆分为单条商品指令重试。"
+            await self.send_alert_card(
+                kind="handoff",
+                title="AI 商品运营助手执行异常",
+                body=f"处理指令时出现异常：`{err_msg}`\n（如需查看客服待办可发 `状态`）",
+                receive_id=reply_target,
+                receive_id_type=reply_type,
+            )
 
     def _run_ws_forever(self) -> None:
         backoff_seq = (2.0, 5.0, 15.0, 30.0)

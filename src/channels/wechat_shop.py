@@ -131,6 +131,7 @@ class WeChatShopAdapter(ChannelAdapter):
         self._stock_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         # 10 分钟类目与运费模板/地址缓存
         self._auth_cats_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._cat_rule_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._logistics_cache: tuple[float, dict[str, Any]] | None = None
         self._delivery_companies_cache: tuple[float, list[dict[str, Any]]] | None = None
 
@@ -583,6 +584,10 @@ class WeChatShopAdapter(ChannelAdapter):
         cid = str(cat_id).strip()
         if not cid:
             return {"ok": False, "errmsg": "缺少 cat_id"}
+        now = time.time()
+        cached = self._cat_rule_cache.get(cid)
+        if cached and now - cached[0] < 600.0:
+            return copy.deepcopy(cached[1])
         raw = await self._post_api_raw("/channels/ec/category/detail", {"cat_id": cid})
         if raw.get("errcode", 0) != 0:
             return {
@@ -631,7 +636,7 @@ class WeChatShopAdapter(ChannelAdapter):
             pass
 
         deposit_cents = int(attr.get("deposit", 0) or 0)
-        return {
+        rule_res = {
             "ok": True,
             "cat_id": cid,
             "name": str(info.get("name") or ""),
@@ -643,7 +648,10 @@ class WeChatShopAdapter(ChannelAdapter):
             "optional_attrs": opt_attrs,
             "sale_attrs": sale_attrs,
             "mandatory_quas": mandatory_quas,
+            "product_qua_list": quas,
         }
+        self._cat_rule_cache[cid] = (time.time(), copy.deepcopy(rule_res))
+        return rule_res
 
     async def get_default_logistics_and_address(self) -> dict[str, Any]:
         now = time.time()
