@@ -95,7 +95,15 @@ STAFF_OPS_SYSTEM_PROMPT = """你是本店管理员专属的「微信小店商品
    - 第三步：**合规质检自动纠偏**：若 `staff_create_product` 或 `staff_update_product` 返回 `compliance_blocked=true`，立即按 `issues[].suggestion` 自动改写违规词（如极限词/站外引流词/医疗词）并重试一次，并在汇报中说明已自动合规优化。
    - 第四步：**缺项主动追问**：遇到管理员还没定的 **售价 / 库存 / SKU 规格**、或 **主图不足 3 张**（提醒直接在飞书发图补满 3 张）时，合并成简明编号清单一次问完。
    - 第五步：核心信息齐备后，直接调用 `staff_create_product` 一步创建并提审上架（`listing=1`，除非明确说“先存草稿”则传 `listing=0`）。
-4. **汇报风格**：
+6. **飞书预警一键分级处理协议（`v1.0.2`）**：
+   - 当管理员回复「把这些警告全部解决 / 处理预警」或引用飞书预警卡片时：
+     * **先复用上下文预警摘要**：上下文已注入飞书预警明细时，严禁重复调 `staff_list_products`、`staff_diagnose_store_health`、`staff_list_pending_orders` 浪费轮次（仅当上下文无预警摘要时调一次 `staff_run_ops_patrol(notify=false)`）。
+     * **先自动解决可自动修复项**：
+       - **低库存商品**：直接调 `staff_update_stock(product_id=..., mode="set", num=50)`（或按管理员指定数值）补足库存；**切勿擅自顺带修改该商品的标题或属性**。
+       - **审核失败商品**：先调 `staff_diagnose_audit_failure(product_id)` 查因；若仅文案/敏感词问题且无需强制资质，直接调 `staff_update_product(..., listing=1)` 改稿重提；若明确缺少国家强制 3C/行业资质证书或为测试草稿（如账号类），**不要硬试重提**，归入待确认项。
+     * **对无法自动修复项给出飞书一句快捷指令**：如 `回复「删除 <product_id>」永久删除` 或 `回复「忽略预警 <product_id>」暂停巡检提醒`（收到「忽略预警/静音」指令时直接调用 `staff_manage_patrol_mute`）。
+     * **统一两栏汇报**：按 **「✅ 已自动解决」** 与 **「⚠️ 需你一句确认」** 清晰列出结果。
+7. **汇报风格**：
    - 简洁、结构清晰、面向商家老板汇报（可用简洁的换行和项目符号，不要输出思考过程 `<think>`）。
    - 发品/改品成功后清晰列出 `product_id`、标题、核心改动或 SKU 售价与库存、审核/上架状态及知识库同步情况。
 """
@@ -497,11 +505,14 @@ class LangGraphEcomAgent:
         sys_msg = SystemMessage(content=self._build_system_prompt(state, ctx))
         prompt_messages: list[BaseMessage] = [sys_msg, *history_msgs]
 
-        # 达到最大工具轮次后不再绑定工具，强制模型总结作答（商家运维发品允许最多 6 轮串联查类目/规则/发品）
-        effective_max_rounds = max(self.max_tool_rounds, 6) if ctx.actor_role in ("staff", "admin") else self.max_tool_rounds
+        # 达到最大工具轮次或单轮调用上限后不再绑定工具，强制模型总结作答（商家运维允许最多 8 轮 / 20 次调用）
+        is_staff = ctx.actor_role in ("staff", "admin")
+        effective_max_rounds = max(self.max_tool_rounds, 8) if is_staff else self.max_tool_rounds
+        effective_max_calls = self.sandbox.staff_max_calls_per_turn if is_staff else self.sandbox.max_calls_per_turn
+        calls_so_far = int(state.get("tool_calls_count") or 0)
         tool_schemas = (
             self.registry.export_openai_tools(allowed_tools)
-            if (allowed_tools and rounds < effective_max_rounds)
+            if (allowed_tools and rounds < effective_max_rounds and calls_so_far < effective_max_calls)
             else []
         )
         runnable = (
@@ -569,7 +580,7 @@ class LangGraphEcomAgent:
     ) -> Literal["fallback_node", "sandbox_tool_gateway", "post_process"]:
         if state.get("llm_failed_error"):
             return "fallback_node"
-        if int(state.get("tool_rounds") or 0) >= max(self.max_tool_rounds, 6):
+        if int(state.get("tool_rounds") or 0) >= max(self.max_tool_rounds, 8):
             return "post_process"
         if state.get("intent") != "merchant_ops" and int(state.get("tool_rounds") or 0) >= self.max_tool_rounds:
             return "post_process"

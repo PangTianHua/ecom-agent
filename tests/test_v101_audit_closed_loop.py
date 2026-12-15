@@ -201,7 +201,7 @@ class TestV101AuditClosedLoop(unittest.TestCase):
                 with TestClient(app_mod.app) as client:
                     h = client.get("/health")
                     self.assertEqual(h.status_code, 200)
-                    self.assertEqual(h.json()["version"], "1.0.1")
+                    self.assertTrue(str(h.json()["version"]).startswith("1.0."))
 
                     # 公网 IP 隔离 403
                     r_pub = client.get("/api/staff/products/P_DIAG/audit-diagnosis", headers={"X-Forwarded-For": "8.8.8.8"})

@@ -224,9 +224,11 @@ class ToolSandbox:
         self,
         default_timeout_s: float = 10.0,
         max_calls_per_turn: int = 8,
+        staff_max_calls_per_turn: int = 20,
     ) -> None:
         self.default_timeout_s = default_timeout_s
         self.max_calls_per_turn = max_calls_per_turn
+        self.staff_max_calls_per_turn = staff_max_calls_per_turn
         self._idempotency_cache: dict[str, float] = {}
 
     def sanitize_args(
@@ -279,9 +281,12 @@ class ToolSandbox:
         safe_args = self.sanitize_args(args, max_arg_str_len=max_arg_str_len)
         sig = f"{tool_name}:{json.dumps(safe_args, ensure_ascii=False, sort_keys=True)}"
 
-        # 1. 单轮工具总次数配额熔断
-        if calls_so_far >= self.max_calls_per_turn:
-            err = {"error": f"本轮工具调用次数已达安全上限({self.max_calls_per_turn})，请直接基于已有信息答复买家。"}
+        # 1. 单轮工具总次数配额熔断（按角色区分：管理员运营允许更多工具，买家严格限 8 次）
+        is_staff = ctx.actor_role in ("staff", "admin")
+        effective_limit = self.staff_max_calls_per_turn if is_staff else self.max_calls_per_turn
+        reply_target_role = "管理员" if is_staff else "买家"
+        if calls_so_far >= effective_limit:
+            err = {"error": f"本轮工具调用次数已达安全上限({effective_limit})，请直接基于已有信息答复{reply_target_role}。"}
             return self._wrap_result(
                 ok=False,
                 status="quota_exceeded",

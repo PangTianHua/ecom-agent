@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import datetime
 from typing import Any, Awaitable, Callable
@@ -19,6 +20,41 @@ class OpsScheduler:
     """
 
     ALERT_COOLDOWN_SECONDS = 6 * 3600.0
+    MUTED_PATROL_KEY = "ops_patrol_muted_products"
+
+    @classmethod
+    def get_muted_patrol_products(cls, storage: Storage) -> dict[str, dict[str, Any]]:
+        raw = storage.get_setting(cls.MUTED_PATROL_KEY, "{}") or "{}"
+        try:
+            loaded = json.loads(raw)
+            return dict(loaded) if isinstance(loaded, dict) else {}
+        except Exception:
+            return {}
+
+    @classmethod
+    def mute_patrol_product(cls, storage: Storage, product_id: str, reason: str = "") -> dict[str, Any]:
+        pid = str(product_id or "").strip()
+        if not pid:
+            return {"ok": False, "errmsg": "缺少 product_id"}
+        muted = cls.get_muted_patrol_products(storage)
+        muted[pid] = {
+            "product_id": pid,
+            "reason": str(reason or "管理员静音预警").strip()[:200],
+            "muted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        storage.set_setting(cls.MUTED_PATROL_KEY, json.dumps(muted, ensure_ascii=False))
+        return {"ok": True, "product_id": pid, "muted": muted[pid], "total_muted": len(muted)}
+
+    @classmethod
+    def unmute_patrol_product(cls, storage: Storage, product_id: str) -> dict[str, Any]:
+        pid = str(product_id or "").strip()
+        if not pid:
+            return {"ok": False, "errmsg": "缺少 product_id"}
+        muted = cls.get_muted_patrol_products(storage)
+        existed = pid in muted
+        muted.pop(pid, None)
+        storage.set_setting(cls.MUTED_PATROL_KEY, json.dumps(muted, ensure_ascii=False))
+        return {"ok": True, "product_id": pid, "removed": existed, "total_muted": len(muted)}
 
     def __init__(
         self,
@@ -58,10 +94,15 @@ class OpsScheduler:
                     }
                 )
 
+        muted_map = self.get_muted_patrol_products(self.storage)
+        muted_ids = set(muted_map.keys())
+
         products = await self.adapter.list_products(status=5, page_size=30)
         low_stock_items: list[dict[str, Any]] = []
         for p in products:
             pid = str(p.get("product_id") or "")
+            if pid in muted_ids:
+                continue
             name = str(p.get("name") or pid)
             stock_map = p.get("stock") or {}
             low_skus = {k: v for k, v in stock_map.items() if isinstance(v, (int, float)) and v <= low_thresh}
@@ -73,6 +114,8 @@ class OpsScheduler:
         for dp in draft_products:
             if int(dp.get("edit_status", 0) or 0) == 3:
                 pid = str(dp.get("product_id") or "")
+                if pid in muted_ids:
+                    continue
                 name = str(dp.get("name") or pid)
                 recs = self.storage.list_product_audit_records(pid, limit=1) if pid else []
                 latest_reason = str(recs[0].get("reason") or "") if recs else ""
@@ -94,6 +137,8 @@ class OpsScheduler:
             "low_stock_items": low_stock_items[:10],
             "audit_failed_count": len(audit_failed_products),
             "audit_failed_products": audit_failed_products[:10],
+            "muted_count": len(muted_ids),
+            "muted_product_ids": sorted(muted_ids),
             "alert_sent": False,
         }
         self.storage.add_event(
@@ -123,7 +168,7 @@ class OpsScheduler:
                     lines.append(f"• **审核失败待整改商品（edit_status=3）**：共 **{len(audit_failed_products)}** 款")
                     for item in audit_failed_products[:3]:
                         lines.append(f"  - {item['name']}（`{item['product_id']}`）：{item['latest_reason'][:80]}")
-                    lines.append("  💡 可直接回复：`诊断并修复审核失败商品 <product_id>`")
+                lines.append("\n💡 可直接回复「全部解决」自动补库并诊断，或回复「删除 <商品ID>」/「忽略预警 <商品ID>」")
                 await self.notifier.notify_ops_event(
                     kind="ops_alert",
                     title="店铺履约、库存与商品审核巡检预警",
