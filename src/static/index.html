@@ -7,10 +7,10 @@
   <script>
     try {
       const saved = localStorage.getItem('color-scheme');
-      if (saved === 'light' || saved === 'dark') {
-        document.querySelector('meta[name="color-scheme"]').content = saved;
-      }
-    } catch {}
+      document.querySelector('meta[name="color-scheme"]').content = saved === 'dark' ? 'dark' : 'light';
+    } catch {
+      document.querySelector('meta[name="color-scheme"]').content = 'light';
+    }
   </script>
   <title>微信小店智能客服与运营工作台 · v1.1.0</title>
   <link rel="stylesheet" href="/static/css/tokens.css" />
@@ -116,7 +116,10 @@
           <span id="pendingBadge" class="badge">待审批: 0</span>
           <button type="button" class="btn btn-sm" id="soundToggleBtn" title="开启或静音提醒音">🔔 提示音: 开</button>
           <button type="button" class="btn btn-sm" id="testSoundBtn" title="试听高危审批提醒音">试听</button>
-          <button type="button" class="btn btn-sm btn-icon" id="themeToggleBtn" aria-label="切换深浅色主题" title="切换浅色/深色模式">☀️</button>
+          <div class="segmented-tabs theme-switch" id="themeSwitch" role="group" aria-label="明暗主题切换">
+            <button type="button" class="seg-btn active" data-theme="light" aria-pressed="true" title="切换为明亮白色主题">☀️ 明亮</button>
+            <button type="button" class="seg-btn" data-theme="dark" aria-pressed="false" title="切换为深色暗黑主题">🌙 深色</button>
+          </div>
         </div>
       </header>
 

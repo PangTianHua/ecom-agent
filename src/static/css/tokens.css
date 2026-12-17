@@ -26,10 +26,10 @@
     --topbar-h: 56px;
 
     /* Light Palette (Default) */
-    --bg-canvas-light: #F6F7F9;
+    --bg-canvas-light: #F7F8FA;
     --bg-surface-light: #FFFFFF;
-    --bg-subtle-light: #F1F4F8;
-    --bg-hover-light: #EDF1F5;
+    --bg-subtle-light: #F8FAFC;
+    --bg-hover-light: #F1F5F9;
     --bg-sidebar-light: #FFFFFF;
 
     --text-primary-light: #0F172A;

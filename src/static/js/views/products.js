@@ -107,7 +107,7 @@ function appendStaffOpsBubble(role, text, tools = []) {
   if (!box) return;
   const div = document.createElement('div');
   div.className = `msg-bubble ${role === 'staff' ? 'buyer' : 'ai'}`;
-  let html = role === 'staff' ? escapeHtml(text) : `<div class="md-prose">${renderSafeMarkdown(text)}</div>`;
+  let html = role === 'staff' ? `<div class="msg-content">${escapeHtml(text)}</div>` : `<div class="md-prose">${renderSafeMarkdown(text)}</div>`;
   if (tools && tools.length) {
     html += `<div class="msg-meta">${tools.map((t) => `<span class="badge purple">${escapeHtml(t)}</span>`).join('')}</div>`;
   }
