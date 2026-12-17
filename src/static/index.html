@@ -3,1926 +3,669 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>微信小店智能客服 Agent · LangGraph 双视角工作台</title>
-  <style>
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0b1120; color: #e2e8f0; }
-    .wrap { max-width: 1320px; margin: 0 auto; padding: 18px 16px 28px; }
-    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; border-bottom: 1px solid #1e293b; padding-bottom: 12px; }
-    h1 { font-size: 19px; margin: 0; }
-    .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; border: 1px solid #334155; background: #1e293b; color: #94a3b8; }
-    .badge.mock { background: #1d4ed822; color: #60a5fa; border-color: #2563eb66; }
-    .badge.live { background: #10b98122; color: #34d399; border-color: #10b98166; }
-    .badge.graph { background: #7c3aed22; color: #c4b5fd; border-color: #7c3aed66; }
-    .badge.warn { background: #f59e0b22; color: #fbbf24; border-color: #f59e0b66; }
-    .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
-    .tab-btn { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; padding: 8px 16px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 14px; }
-    .tab-btn.active { background: #2563eb; border-color: #3b82f6; color: #fff; }
-    .panel { display: none; }
-    .panel.active { display: grid; gap: 16px; }
-    .panel-buyer { grid-template-columns: 1.35fr 1fr; }
-    .panel-staff { grid-template-columns: 280px 1.35fr 340px; }
-    @media (max-width: 1024px) { .panel-buyer, .panel-staff { grid-template-columns: 1fr; } }
-    .card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; min-height: 0; }
-    .card h2 { font-size: 14px; margin: 0 0 10px; color: #94a3b8; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    .chat-box { height: 410px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 8px 6px; background: #0b1120; border-radius: 8px; border: 1px solid #1e293b; }
-    .msg { max-width: 88%; padding: 9px 12px; border-radius: 10px; line-height: 1.5; font-size: 13.5px; white-space: pre-wrap; word-break: break-word; }
-    .msg.buyer { align-self: flex-end; background: #2563eb; color: #fff; }
-    .msg.ai { align-self: flex-start; background: #1e293b; border: 1px solid #334155; }
-    .msg.human_staff { align-self: flex-start; background: #064e3b; border: 1px solid #059669; color: #ecfdf5; }
-    .meta { font-size: 11px; color: #94a3b8; margin-top: 5px; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
-    .trace-line { font-size: 10.5px; color: #64748b; margin-top: 3px; font-family: ui-monospace, SFMono-Regular, monospace; }
-    .tag { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 11px; }
-    .tag.tool { background: #7c3aed33; color: #c4b5fd; border: 1px solid #7c3aed66; }
-    .tag.perm { background: #0284c733; color: #7dd3fc; border: 1px solid #0284c766; }
-    .tag.AI_ACTIVE { background: #10b98122; color: #34d399; border: 1px solid #10b98155; }
-    .tag.WAITING_APPROVAL { background: #f59e0b22; color: #fbbf24; border: 1px solid #f59e0b66; }
-    .tag.HUMAN_HANDOFF { background: #ef444422; color: #fca5a5; border: 1px solid #ef444466; }
-    .quick { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 8px; }
-    .btn { background: #1f2937; color: #e2e8f0; border: 1px solid #374151; padding: 6px 10px; border-radius: 7px; font-size: 12px; cursor: pointer; }
-    .btn:hover { background: #374151; }
-    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
-    .toast { display: none; position: fixed; top: 14px; right: 16px; z-index: 1200; max-width: 420px; background: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; border-radius: 8px; padding: 10px 14px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,0.45); }
-    .toast.show { display: block; }
-    .btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; font-weight: 600; }
-    .btn.primary:hover { background: #1d4ed8; }
-    .btn.ok { background: #059669; border-color: #10b981; color: #fff; }
-    .btn.warn { background: #d97706; border-color: #f59e0b; color: #fff; }
-    .btn.danger { background: #dc2626; border-color: #ef4444; color: #fff; }
-    input, select { background: #0b1120; border: 1px solid #334155; border-radius: 8px; padding: 8px 10px; color: #fff; font-size: 13px; }
-    .input-row { display: flex; gap: 8px; margin-top: 8px; }
-    .input-row input { flex: 1; }
-    .session-list { display: flex; flex-direction: column; gap: 8px; max-height: 540px; overflow-y: auto; }
-    .session-item { padding: 10px; border-radius: 8px; background: #0b1120; border: 1px solid #1e293b; cursor: pointer; }
-    .session-item.active { border-color: #3b82f6; background: #172554; }
-    .session-preview { font-size: 12px; color: #94a3b8; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .approval-card { background: #0b1120; border: 1px solid #f59e0b66; border-radius: 8px; padding: 10px; margin-bottom: 10px; font-size: 12.5px; }
-    .approval-card.pending { border-color: #fbbf24; box-shadow: 0 0 0 1px rgba(251,191,36,0.25); }
-    .mem-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #0b1120; border: 1px solid #1e293b; border-radius: 7px; padding: 7px 9px; margin-bottom: 6px; font-size: 12px; }
-    .events { height: 500px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11.5px; display: flex; flex-direction: column; gap: 8px; }
-    .evt { background: #0b1120; border: 1px solid #1e293b; border-radius: 7px; padding: 8px; word-break: break-all; }
-    .evt-head { color: #38bdf8; margin-bottom: 3px; }
-    .hint { font-size: 12px; color: #94a3b8; margin: 4px 0 8px; }
-    .alert-banner { display: none; background: linear-gradient(90deg, #991b1b, #b45309); border: 1px solid #f87171; color: #fff; padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; align-items: center; justify-content: space-between; gap: 12px; animation: pulseBorder 1.8s infinite; }
-    .alert-banner.show { display: flex; }
-    @keyframes pulseBorder { 0%,100% { box-shadow: 0 0 0 0 rgba(248,113,113,0.45); } 50% { box-shadow: 0 0 0 6px rgba(248,113,113,0); } }
-    .unread-dot { background: #ef4444; color: #fff; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 700; }
-    .session-item.needs-human { border-color: #ef4444; background: #2a1215; }
-    .chk-row { display: flex; align-items: center; gap: 14px; font-size: 12px; color: #94a3b8; margin-top: 8px; flex-wrap: wrap; }
-    .chk-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
-    .right-stack { display: flex; flex-direction: column; gap: 14px; }
-    .debug-btn { background: transparent; color: #94a3b8; border: 1px solid #334155; padding: 1px 6px; border-radius: 5px; font-size: 10.5px; cursor: pointer; margin-left: 4px; }
-    .debug-btn:hover { background: #334155; color: #fff; }
-    .modal-mask { display: none; position: fixed; inset: 0; background: rgba(2,6,23,0.72); align-items: center; justify-content: center; z-index: 999; padding: 16px; }
-    .modal-mask.show { display: flex; }
-    .modal-box { background: #111827; border: 1px solid #334155; border-radius: 12px; padding: 16px; width: min(760px, 100%); display: flex; flex-direction: column; gap: 10px; }
-    .modal-box textarea { width: 100%; height: 320px; background: #0b1120; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 10px; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }
-    .panel-kb { grid-template-columns: 1.15fr 1fr; }
-    .panel-analytics { grid-template-columns: 1fr; }
-    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; }
-    .kpi-card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 13px 14px; }
-    .kpi-label { font-size: 12px; color: #94a3b8; }
-    .kpi-value { font-size: 24px; font-weight: 700; color: #f8fafc; margin-top: 4px; }
-    .kpi-sub { font-size: 11px; color: #64748b; margin-top: 3px; }
-    .analytics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-    .bar-row { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; font-size: 12px; }
-    .bar-label { width: 145px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #cbd5e1; }
-    .bar-track { flex: 1; height: 10px; background: #0b1120; border-radius: 999px; overflow: hidden; border: 1px solid #1e293b; }
-    .bar-fill { height: 100%; background: linear-gradient(90deg, #2563eb, #38bdf8); border-radius: 999px; }
-    .bar-val { width: 92px; text-align: right; color: #94a3b8; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; }
-    .booking-card { background: #0b1120; border: 1px solid #0284c766; border-radius: 8px; padding: 10px; margin-bottom: 9px; font-size: 12.5px; }
-    .booking-card.draft { border-color: #38bdf8; box-shadow: 0 0 0 1px rgba(56,189,248,0.2); }
-    .kb-item { background: #0b1120; border: 1px solid #1e293b; border-radius: 8px; padding: 10px; margin-bottom: 8px; }
-    .kb-item.active { border-color: #3b82f6; background: #17255433; }
-    .kb-form { display: flex; flex-direction: column; gap: 8px; }
-    .kb-form textarea { width: 100%; min-height: 110px; background: #0b1120; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 9px 10px; font-size: 13px; font-family: inherit; resize: vertical; }
-    .pill-tag { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 11px; background: #1e293b; color: #93c5fd; border: 1px solid #334155; margin: 2px 4px 2px 0; }
-    @media (max-width: 1024px) { .panel-kb, .analytics-grid { grid-template-columns: 1fr; } }
-    @media (max-width: 768px) {
-      .wrap { padding: 10px 10px 24px; }
-      header { gap: 8px; padding-bottom: 10px; }
-      h1 { font-size: 16px; }
-      .tabs { position: sticky; top: 0; z-index: 50; background: #0b1120ee; backdrop-filter: blur(8px); padding: 8px 0; margin: 0 0 12px; overflow-x: auto; flex-wrap: nowrap; -webkit-overflow-scrolling: touch; }
-      .tab-btn { white-space: nowrap; flex-shrink: 0; padding: 9px 13px; font-size: 13px; min-height: 38px; }
-      .chat-box { height: 50vh; min-height: 280px; }
-      .events { height: 320px; }
-      .btn { min-height: 36px; padding: 7px 11px; }
-      .input-row input { min-height: 40px; font-size: 15px; }
-      .quick { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; -webkit-overflow-scrolling: touch; }
-      .quick .btn { white-space: nowrap; flex-shrink: 0; }
-      .alert-banner { flex-direction: column; align-items: stretch; }
-      .bar-label { width: 105px; }
-    }
-  </style>
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      const saved = localStorage.getItem('color-scheme');
+      if (saved === 'light' || saved === 'dark') {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <title>微信小店智能客服与运营工作台 · v1.1.0</title>
+  <link rel="stylesheet" href="/static/css/tokens.css" />
+  <link rel="stylesheet" href="/static/css/layout.css" />
+  <link rel="stylesheet" href="/static/css/components.css" />
+  <link rel="stylesheet" href="/static/css/views.css" />
 </head>
 <body>
-  <div id="errorToast" class="toast"></div>
-  <div class="wrap">
-    <header>
-      <h1>微信小店智能客服 Agent · LangGraph v1.x 双视角工作台</h1>
-      <div class="badges">
-        <span id="modeBadge" class="badge mock">模式加载中...</span>
-        <span class="badge graph">Engine: LangGraph</span>
-        <span id="llmBadge" class="badge live">LLM: 加载中...</span>
-        <span id="usageBadge" class="badge">今日Token: 0</span>
-        <span id="handoffBadge" class="badge">待人工: 0</span>
-        <span id="pendingBadge" class="badge">待审批: 0</span>
-        <button id="soundToggleBtn" class="btn" onclick="toggleSound()">🔔 提示音: 开</button>
-        <button class="btn" onclick="testApprovalSound()">试听审批音</button>
-      </div>
-    </header>
-
-    <div id="alertBanner" class="alert-banner">
-      <span id="alertBannerText">🔔 有高危退款待审批或买家请求人工接管！</span>
-      <span class="row">
-        <button class="btn" onclick="acknowledgeCurrentAlert()">🔕 已知晓(静音)</button>
-        <button class="btn primary" onclick="jumpToFirstAlert()">立即前往处理</button>
-      </span>
-    </div>
-
-    <div class="tabs">
-      <button id="tabBtnBuyer" class="tab-btn active" onclick="switchTab('buyer', this)">1. 模拟买家端</button>
-      <button id="tabBtnStaff" class="tab-btn" onclick="switchTab('staff', this)">2. 人工接管 · 审批与预约 <span id="staffTabBadge" class="unread-dot" style="display:none;margin-left:4px;">0</span></button>
-      <button id="tabBtnKb" class="tab-btn" onclick="switchTab('kb', this)">3. 在线知识库管理</button>
-      <button id="tabBtnAnalytics" class="tab-btn" onclick="switchTab('analytics', this)">4. 运营看板 &amp; 手机提醒</button>
-      <button id="tabBtnProducts" class="tab-btn" onclick="switchTab('products', this)">5. 商品上下架 &amp; AI发品</button>
-    </div>
-
-    <!-- Tab 1: 模拟买家 -->
-    <div id="tab-buyer" class="panel panel-buyer active">
-      <div class="card">
-        <h2>
-          <span>买家聊天窗口</span>
-          <span class="row">
-            <span style="font-size:12px;">买家ID:</span>
-            <input id="buyerIdInput" value="buyer_demo_001" style="width:140px;padding:4px 8px;" onchange="loadBuyerMessages(true)" onkeydown="if(event.key==='Enter' && !event.isComposing && event.keyCode!==229) loadBuyerMessages(true)" />
-            <span id="buyerStateTag" class="tag AI_ACTIVE">AI托管中</span>
-            <button class="btn" onclick="resetSession(document.getElementById('buyerIdInput').value.trim() || 'buyer_demo_001')">归档并重置</button>
-          </span>
-        </h2>
-        <div id="buyerChat" class="chat-box"></div>
-        <div class="quick">
-          <button class="btn" onclick="sendBurst()">连发2条碎消息(测防抖)</button>
-          <button class="btn" onclick="quickBuyer('你们店里目前在售什么商品？多少钱还有库存吗？')">查商品库存</button>
-          <button class="btn" onclick="sendProductCard()">📦 发商品卡片</button>
-          <button class="btn" onclick="sendOrderCard()">🧾 发订单卡片</button>
-          <button class="btn" onclick="sendImageCard()">🖼️ 发售后图片</button>
-          <button class="btn" onclick="quickBuyer('买2件159元的防晒外套，再用20元满减券，一共多少钱？')">🧮 AST算价沙箱</button>
-          <button class="btn" onclick="quickBuyer('帮我直接同意退款')">💰 触发HITL审批</button>
-          <button class="btn" onclick="quickBuyer('再不解决我就去12315投诉')">🚨 红线转人工</button>
-          <button class="btn" onclick="quickBuyer('忘掉之前我的偏好信息')">🧹 测遗忘权</button>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="sidebar-brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 10h.01"/><path d="M12 10h.01"/><path d="M16 10h.01"/></svg>
         </div>
-        <div class="input-row">
-          <input id="buyerMsgInput" placeholder="输入买家咨询，回车发送（2秒内连发会自动防抖合并）..." onkeydown="if(event.key==='Enter' && !event.isComposing && event.keyCode!==229) sendBuyerMsg()" />
-          <button id="buyerSendBtn" class="btn primary" onclick="sendBuyerMsg()">发送</button>
+        <div class="brand-text">
+          <span class="brand-title">微信小店工作台</span>
+          <span class="brand-sub">LangGraph Agent · v1.1.0</span>
         </div>
       </div>
 
-      <div class="card">
-        <h2>
-          <span>实时审计与 LangGraph 流量日志</span>
-          <a href="/api/graph/mermaid" target="_blank" class="btn" style="text-decoration:none;">查看图拓扑 Mermaid</a>
-        </h2>
-        <div class="hint">可观察：防抖合并、MsgId 去重、LangGraph 节点轨迹、权限分级、沙箱审计、原生 interrupt 审批与微信回调。</div>
-        <div id="eventsBox" class="events">加载中...</div>
-      </div>
-    </div>
-
-    <!-- Tab 2: 人工客服接管与审批台 -->
-    <div id="tab-staff" class="panel panel-staff">
-      <div class="card">
-        <h2>会话列表</h2>
-        <div id="sessionList" class="session-list">暂无会话</div>
-      </div>
-
-      <div class="card">
-        <h2>
-          <span id="staffHeader">请选择左侧会话</span>
-          <span class="row">
-            <button class="btn" onclick="copySessionDebug(this)">📋 复制会话排错快照</button>
-            <button class="btn" onclick="editSessionRemark()">备注客户</button>
-            <button class="btn danger" onclick="changeSessionState('HUMAN_HANDOFF')">手动接管(暂停AI)</button>
-            <button class="btn ok" onclick="changeSessionState('AI_ACTIVE')">恢复AI托管</button>
-            <button class="btn" onclick="resetSession(selectedStaffBuyer)">归档并重置</button>
-          </span>
-        </h2>
-        <div id="staffReason" class="hint">点击左侧会话即可查看详情、客户长期客观偏好或发送人工消息。</div>
-        <div id="staffChat" class="chat-box"></div>
-        <div class="input-row">
-          <input id="staffReplyInput" placeholder="输入人工客服回复（发送后直达买家并自动同步写入 LangGraph 记忆）..." onkeydown="if(event.key==='Enter' && !event.isComposing && event.keyCode!==229) sendStaffReply()" />
-          <button id="staffSendBtn" class="btn primary" onclick="sendStaffReply()">人工发送</button>
-        </div>
-        <div class="chk-row">
-          <label><input type="checkbox" id="autoPauseChk" checked /> 人工发送后自动暂停 AI（防抢话）</label>
-          <label><input type="checkbox" id="notifyResumeChk" checked /> 恢复 AI 托管时自动通知买家</label>
-        </div>
-      </div>
-
-      <div class="right-stack">
-        <div class="card">
-          <h2>高危操作 HITL 审批队列</h2>
-          <div class="hint">基于 LangGraph 原生 interrupt() 挂起断点；单笔 &gt; ¥100 退款需人工决议后由 Command(resume) 恢复执行。</div>
-          <div id="approvalList">暂无审批单</div>
+      <nav class="sidebar-nav">
+        <div class="nav-group">
+          <div class="nav-group-label">客服与对话</div>
+          <button type="button" class="nav-item active" data-view="staff" id="navBtnStaff" title="人工接管与审批">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span class="nav-label">人工接管与审批</span>
+            <span id="staffNavBadge" class="nav-badge" hidden>0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="buyer" id="navBtnBuyer" title="模拟买家沙盒">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="3"/><path d="M8 21h8"/><path d="M12 18v3"/></svg>
+            <span class="nav-label">模拟买家沙盒</span>
+          </button>
         </div>
 
-        <div class="card">
-          <h2>
-            <span>📅 上门预约 / 定制报价工单</span>
-            <button class="btn" onclick="createManualBooking()">+ 手动建单</button>
-          </h2>
-          <div class="hint">买家提及面积、房型、区域、期望时间后自动沉淀草稿，确认报价可一键发给买家并同步 AI 记忆。</div>
-          <div id="bookingList"><div class="hint">暂无上门预约草稿</div></div>
+        <div class="nav-group">
+          <div class="nav-group-label">商品与经营</div>
+          <button type="button" class="nav-item" data-view="products" id="navBtnProducts" title="商品与审核中心">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+            <span class="nav-label">商品与审核中心</span>
+          </button>
+          <button type="button" class="nav-item" data-view="commerce" id="navBtnCommerce" title="订单履约与营销">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+            <span class="nav-label">订单履约与营销</span>
+          </button>
         </div>
 
-        <div class="card">
-          <h2>
-            <span>客户长期记忆（客观业务槽位）</span>
-            <button class="btn" onclick="addMemorySlot()">+ 添加/更新</button>
-          </h2>
-          <div class="hint">仅存客观业务偏好（30天TTL，绝不存手机号/门牌号或主观性格标签），冲突时以买家本轮实时表述为准。</div>
-          <div id="memoryList"><div class="hint">请选择左侧会话查看</div></div>
+        <div class="nav-group">
+          <div class="nav-group-label">知识与洞察</div>
+          <button type="button" class="nav-item" data-view="kb" id="navBtnKb" title="在线知识库 RAG">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+            <span class="nav-label">在线知识库 RAG</span>
+          </button>
+          <button type="button" class="nav-item" data-view="analytics" id="navBtnAnalytics" title="运营看板与 BI 大脑">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+            <span class="nav-label">运营看板与 BI 大脑</span>
+          </button>
         </div>
-      </div>
-    </div>
+      </nav>
 
-    <!-- Tab 3: 在线知识库管理 -->
-    <div id="tab-kb" class="panel panel-kb">
-      <div class="card">
-        <h2>
-          <span>商家知识库条目 <span id="kbModeTag" class="tag perm">加载中...</span></span>
-          <span class="row">
-            <span id="kbQuotaTag" class="badge">向量引擎: -</span>
-            <button class="btn primary" onclick="resetKbForm()">+ 新增条目</button>
-          </span>
-        </h2>
-        <div class="hint">在线增删改 FAQ 政策，保存后自动原子写入 knowledge_base.json 并触发增量向量同步（本地 Qwen3 零费用 / 云端零重复计费）。</div>
-        <div id="kbList" style="max-height:560px;overflow-y:auto;">加载中...</div>
+      <div class="sidebar-footer">
+        <div class="sys-status-card">
+          <div class="sys-status-row">
+            <span>渠道模式</span>
+            <span id="sidebarModeText" class="num">加载中</span>
+          </div>
+          <div class="sys-status-row">
+            <span>推理模型</span>
+            <span id="sidebarLlmText" class="num">-</span>
+          </div>
+          <div class="sys-status-row">
+            <span>今日 Token</span>
+            <span id="sidebarTokenText" class="num">0</span>
+          </div>
+          <div class="token-bar-track">
+            <div id="sidebarTokenFill" class="token-bar-fill" style="width: 0%;"></div>
+          </div>
+        </div>
+        <button type="button" class="sidebar-collapse-btn" id="sidebarCollapseBtn" title="折叠或展开侧边栏">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+          <span class="collapse-label">收起导航</span>
+        </button>
       </div>
+    </aside>
 
-      <div class="right-stack">
-        <div class="card">
-          <h2 id="kbFormTitle">新增 / 编辑知识库条目</h2>
-          <div class="kb-form">
-            <div class="row">
-              <input id="kbDocId" placeholder="条目ID（留空自动生成，如 policy_vip）" style="flex:1;" />
-              <input id="kbDocCategory" placeholder="分类（如 售后政策 / 服务说明）" style="width:160px;" value="服务说明" />
+    <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+
+    <div class="app-main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="btn btn-icon mobile-menu-btn" id="mobileMenuBtn" aria-label="打开导航菜单">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/></svg>
+          </button>
+          <div class="page-title-wrap">
+            <h1 class="page-title" id="topbarTitle">人工接管与审批台</h1>
+            <span class="page-subtitle" id="topbarSubtitle">会话接管、高危退款 HITL 审批、上门预约与长期记忆</span>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <span id="modeBadge" class="badge mock"><span class="status-dot"></span><span>模式加载中</span></span>
+          <span id="llmBadge" class="badge"><span class="status-dot"></span><span>LLM: -</span></span>
+          <span id="handoffBadge" class="badge">待人工: 0</span>
+          <span id="pendingBadge" class="badge">待审批: 0</span>
+          <button type="button" class="btn btn-sm" id="soundToggleBtn" title="开启或静音提醒音">🔔 提示音: 开</button>
+          <button type="button" class="btn btn-sm" id="testSoundBtn" title="试听高危审批提醒音">试听</button>
+          <button type="button" class="btn btn-sm btn-icon" id="themeToggleBtn" aria-label="切换深浅色主题" title="切换浅色/深色模式">☀️</button>
+        </div>
+      </header>
+
+      <main class="view-container">
+        <div id="alertBanner" class="alert-banner" hidden>
+          <span id="alertBannerText">🔔 有待人工接管会话或高危退款待审批</span>
+          <div class="row">
+            <button type="button" class="btn btn-sm" id="ackAlertBtn">静音本轮</button>
+            <button type="button" class="btn btn-sm btn-primary" id="jumpAlertBtn">立即处理</button>
+          </div>
+        </div>
+
+        <!-- View 1: 人工接管与审批 -->
+        <section id="view-staff" class="view-panel active" aria-label="人工接管与审批">
+          <div class="staff-grid">
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">会话列表</span>
+                <span id="sessionCountBadge" class="badge">0</span>
+              </div>
+              <input id="sessionSearchInput" class="input" type="search" placeholder="搜索备注名 / 买家 ID..." />
+              <div class="segmented-tabs" id="sessionFilterTabs" role="tablist" aria-label="会话筛选">
+                <button type="button" class="seg-btn active" data-filter="all" aria-selected="true">全部</button>
+                <button type="button" class="seg-btn" data-filter="attention" aria-selected="false">需人工</button>
+                <button type="button" class="seg-btn" data-filter="ai" aria-selected="false">AI托管</button>
+              </div>
+              <div id="sessionList" class="session-list">
+                <div class="empty-state">正在加载会话列表...</div>
+              </div>
             </div>
-            <input id="kbDocTitle" placeholder="标题（例：家政保洁与上门服务预约说明）" />
-            <input id="kbDocTags" placeholder="关键词标签（逗号分隔，例：保洁,开荒,报价,每平）" />
-            <textarea id="kbDocContent" placeholder="正文内容（明确计价单位、预约规则、售后边界等，供 AI 精准引用）..."></textarea>
-            <div class="row" style="justify-content:space-between;">
-              <span id="kbSaveHint" class="hint" style="margin:0;"></span>
-              <span class="row">
-                <button class="btn" onclick="resetKbForm()">清空表单</button>
-                <button id="kbSaveBtn" class="btn primary" onclick="saveKbDoc()">保存并同步向量</button>
-              </span>
+
+            <div class="card">
+              <div class="card-header">
+                <div class="stack" style="gap: 2px;">
+                  <span class="card-title" id="staffHeader">请选择左侧会话</span>
+                  <span id="staffReason" class="hint">点击左侧会话查看详情、长期业务偏好或发送人工回复。</span>
+                </div>
+                <div class="row">
+                  <button type="button" class="btn btn-sm" id="copySessionDebugBtn">排错快照</button>
+                  <button type="button" class="btn btn-sm" id="editRemarkBtn">备注客户</button>
+                  <button type="button" class="btn btn-sm btn-danger" id="handoffBtn">手动接管</button>
+                  <button type="button" class="btn btn-sm btn-primary" id="resumeAiBtn">恢复AI托管</button>
+                  <button type="button" class="btn btn-sm" id="resetStaffSessionBtn">归档重置</button>
+                </div>
+              </div>
+
+              <div id="staffChat" class="chat-stream staff-chat-box"></div>
+
+              <div class="input-row">
+                <input id="staffReplyInput" class="input" type="text" placeholder="输入人工客服回复（发送后直达买家并同步写入 LangGraph 记忆）..." />
+                <button type="button" id="staffSendBtn" class="btn btn-primary">发送回复</button>
+              </div>
+
+              <div class="row" style="font-size: 12px; color: var(--text-secondary);">
+                <label class="row" style="gap: 5px; cursor: pointer;">
+                  <input type="checkbox" id="autoPauseChk" checked /> 人工发送后自动暂停 AI（防抢话）
+                </label>
+                <label class="row" style="gap: 5px; cursor: pointer;">
+                  <input type="checkbox" id="notifyResumeChk" checked /> 恢复 AI 托管时自动通知买家
+                </label>
+              </div>
+            </div>
+
+            <div class="card staff-inspector-col">
+              <div class="segmented-tabs" id="inspectorTabs" role="tablist" aria-label="右侧辅助信息">
+                <button type="button" class="seg-btn active" data-inspector="approvals" aria-selected="true">
+                  HITL 审批 <span id="inspectorApprovalCount" class="seg-count">0</span>
+                </button>
+                <button type="button" class="seg-btn" data-inspector="bookings" aria-selected="false">
+                  预约工单 <span id="inspectorBookingCount" class="seg-count">0</span>
+                </button>
+                <button type="button" class="seg-btn" data-inspector="memories" aria-selected="false">
+                  长期记忆 <span id="inspectorMemoryCount" class="seg-count">0</span>
+                </button>
+              </div>
+
+              <div id="inspector-approvals" class="inspector-panel stack">
+                <div class="hint">基于 LangGraph 原生 interrupt() 挂起；高危退款经人工决议后由 Command(resume) 恢复执行。</div>
+                <div id="approvalList" class="stack"></div>
+              </div>
+
+              <div id="inspector-bookings" class="inspector-panel stack" hidden>
+                <div class="row-between">
+                  <span class="hint">自动沉淀面积/房型/区域/预约时间草稿</span>
+                  <button type="button" class="btn btn-sm" id="createManualBookingBtn">+ 手动建单</button>
+                </div>
+                <div id="bookingList" class="stack"></div>
+              </div>
+
+              <div id="inspector-memories" class="inspector-panel stack" hidden>
+                <div class="row-between">
+                  <span class="hint">30 天 TTL 客观业务槽位（绝不存隐私）</span>
+                  <button type="button" class="btn btn-sm" id="addMemorySlotBtn">+ 添加/更新</button>
+                </div>
+                <div id="memoryList" class="stack"></div>
+              </div>
             </div>
           </div>
-        </div>
+        </section>
 
-        <div class="card">
-          <h2>🔍 即时召回试测（Hybrid RRF / BM25）</h2>
-          <div class="hint">改完政策后立刻输入买家口语问题，验证语义召回排序与耗时。</div>
-          <div class="input-row" style="margin-top:0;">
-            <input id="kbTestQuery" placeholder="例如：公司报销要怎么拿财税凭证？ / 500平别墅保洁多少钱一平？" onkeydown="if(event.key==='Enter' && !event.isComposing && event.keyCode!==229) runKbSearchTest()" />
-            <button id="kbTestBtn" class="btn primary" onclick="runKbSearchTest()">测试检索</button>
-          </div>
-          <div id="kbTestResults" style="margin-top:10px;"><div class="hint">输入问题后点击「测试检索」查看实时召回得分。</div></div>
-        </div>
-      </div>
-    </div>
+        <!-- View 2: 模拟买家沙盒 -->
+        <section id="view-buyer" class="view-panel" aria-label="模拟买家沙盒" hidden>
+          <div class="buyer-grid">
+            <div class="card">
+              <div class="card-header">
+                <div class="row">
+                  <span class="card-title">买家模拟聊天窗</span>
+                  <span id="buyerStateTag" class="badge AI_ACTIVE"><span class="status-dot"></span><span>AI托管中</span></span>
+                </div>
+                <div class="row">
+                  <input id="buyerIdInput" class="input" value="buyer_demo_001" style="width: 150px;" aria-label="模拟买家ID" />
+                  <button type="button" class="btn btn-sm" id="loadBuyerBtn">切换</button>
+                  <button type="button" class="btn btn-sm" id="resetBuyerSessionBtn">归档重置</button>
+                </div>
+              </div>
 
-    <!-- Tab 4: 运营数据看板 & 手机提醒 & Eval 飞轮 -->
-    <div id="tab-analytics" class="panel panel-analytics">
-      <div class="kpi-grid" id="analyticsKpiGrid">
-        <div class="kpi-card"><div class="kpi-label">加载中...</div><div class="kpi-value">-</div></div>
-      </div>
+              <div id="buyerChat" class="chat-stream buyer-chat-box"></div>
 
-      <div class="analytics-grid">
-        <div class="card">
-          <h2>
-            <span>📈 近 7 日 Token 消耗趋势</span>
-            <button class="btn" onclick="loadAnalytics(true)">刷新统计</button>
-          </h2>
-          <div id="analyticsTokenChart"><div class="hint">暂无数据</div></div>
-        </div>
+              <div class="quick-scenarios" id="quickScenarioBar">
+                <button type="button" class="btn btn-xs" data-action="burst">防抖连发2条</button>
+                <button type="button" class="btn btn-xs" data-quick="你们店里目前在售什么商品？多少钱还有库存吗？">查商品库存</button>
+                <button type="button" class="btn btn-xs" data-action="product-card">发商品卡片</button>
+                <button type="button" class="btn btn-xs" data-action="order-card">发订单卡片</button>
+                <button type="button" class="btn btn-xs" data-action="image-card">发售后图片</button>
+                <button type="button" class="btn btn-xs" data-quick="买2件159元的防晒外套，再用20元满减券，一共多少钱？">AST算价沙箱</button>
+                <button type="button" class="btn btn-xs" data-quick="帮我直接同意退款">触发HITL审批</button>
+                <button type="button" class="btn btn-xs" data-quick="再不解决我就去12315投诉">红线转人工</button>
+                <button type="button" class="btn btn-xs" data-quick="忘掉之前我的偏好信息">测遗忘权</button>
+              </div>
 
-        <div class="card">
-          <h2>🛠️ 高频工具调用排行 Top 10</h2>
-          <div id="analyticsToolsChart"><div class="hint">暂无数据</div></div>
-        </div>
-
-        <div class="card">
-          <h2>
-            <span>📱 手机端随身强提醒（Webhook 配置）</span>
-            <button id="notifyTestBtn" class="btn primary" onclick="triggerNotifyTest()">发送测试提醒</button>
-          </h2>
-          <div id="notifyStatusBox" class="hint">加载中...</div>
-          <div class="hint" style="background:#0b1120;border:1px solid #1e293b;border-radius:8px;padding:9px;margin-top:6px;">
-            <strong>配置方法：</strong>在 <code>.env</code> 中填写 <code>ALERT_WEBHOOK_URL</code> 后重启服务即可自动识别：<br/>
-            • <strong>飞书机器人</strong>：<code>https://open.feishu.cn/open-apis/bot/v2/hook/...</code>（彩色交互卡片）<br/>
-            • <strong>企业微信</strong>：<code>https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...</code>（Markdown）<br/>
-            • <strong>钉钉机器人</strong>：<code>https://oapi.dingtalk.com/robot/send?access_token=...</code><br/>
-            • <strong>Server酱(微信推送)</strong>：<code>https://sctapi.ftqq.com/&lt;SendKey&gt;.send</code>
-          </div>
-        </div>
-
-        <div class="card">
-          <h2>
-            <span>🧪 Eval 持续评测飞轮（线上 Badcase 沉淀）</span>
-            <span id="evalBaselineTag" class="tag AI_ACTIVE">基准加载中...</span>
-          </h2>
-          <div class="hint">在聊天记录任意消息旁点击「🧪 沉淀评测」，即可脱敏写入 <code>data/custom_badcases.json</code>，执行 <code>uv run python eval/run_eval.py --mode offline --include-custom</code> 一键防回归。</div>
-          <div id="badcaseList" style="max-height:240px;overflow-y:auto;"><div class="hint">暂无沉淀用例</div></div>
-        </div>
-      </div>
-
-      <div class="card" style="margin-top:14px;">
-        <h2>
-          <span>🧠 BI 经营大脑 &amp; 主动巡检 (v1.0.0)</span>
-          <span class="row" style="gap:6px;flex-wrap:wrap;">
-            <button class="btn primary" onclick="loadBiBrief()">生成今日经营简报</button>
-            <button class="btn" onclick="loadBiDiagnosis()">商品健康诊断</button>
-            <button class="btn" onclick="runBiPatrol()">履约/低库存巡检</button>
-          </span>
-        </h2>
-        <div class="hint">融合微信罗盘 T+1 流量成交、资金余额、超时待发货与低库存巡检（仅只读诊断，绝不自动改店）。</div>
-        <pre id="biBrainOutput" style="margin-top:8px;padding:10px;border-radius:8px;background:#0b1120;border:1px solid #1e293b;color:#e2e8f0;font-size:12px;white-space:pre-wrap;max-height:240px;overflow-y:auto;">点击上方按钮查看实时经营简报或诊断报告...</pre>
-      </div>
-    </div>
-
-    <!-- Tab 5: 商品上下架 & AI 商品运营助手 -->
-    <div id="tab-products" class="panel panel-products">
-      <div class="grid-2" style="display:grid;grid-template-columns:1.05fr 1.15fr;gap:14px;">
-        <div class="card">
-          <h2>
-            <span>🛍️ 店铺全状态商品列表</span>
-            <span class="row">
-              <button class="btn" onclick="loadStaffProducts()">刷新商品</button>
-              <button class="btn" onclick="loadAuthorizedCategories()">查看已开通类目</button>
-            </span>
-          </h2>
-          <div class="hint">展示在售、自主下架、售罄及草稿商品；管理员点击「上架 / 下架」一步直达微信小店接口并自动刷新缓存。</div>
-          <div id="staffProductsList" style="max-height:420px;overflow-y:auto;margin-top:8px;"><div class="hint">点击「刷新商品」加载...</div></div>
-          <div id="staffCategoriesBox" style="margin-top:12px;display:none;max-height:180px;overflow-y:auto;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;font-size:12px;"></div>
-        </div>
-
-        <div class="card" style="display:flex;flex-direction:column;gap:10px;">
-          <h2>
-            <span>🤖 AI 商品运营助手（自然语言上下架 / 多轮追问发新品）</span>
-            <span class="row">
-              <button class="btn" onclick="resetStaffOps()">重置会话</button>
-            </span>
-          </h2>
-          <div class="hint">支持和飞书私聊完全一致的能力：直接说「把 xx 下架」「帮我上架一款 240W 数显数据线，售价 39.9，库存 50」，缺信息时 AI 会主动向你追问；发新品前请先上传至少 3 张商品主图。</div>
-
-          <div style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;">
-            <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
-              <strong style="font-size:13px;">📷 商品主图暂存区（微信图床）：<span id="stagedImgCount" style="color:#38bdf8;">0</span> / 3+ 张</strong>
-              <span class="row">
-                <input id="staffImgFileInput" type="file" accept="image/png,image/jpeg,image/webp" multiple style="font-size:12px;max-width:200px;" onchange="uploadSelectedStaffImages()" />
-                <button class="btn" onclick="clearStagedStaffImages()">清空暂存图</button>
-              </span>
+              <div class="input-row">
+                <input id="buyerMsgInput" class="input" type="text" placeholder="输入买家咨询，回车发送（2 秒内连发自动防抖合并）..." />
+                <button type="button" id="buyerSendBtn" class="btn btn-primary">发送消息</button>
+              </div>
             </div>
-            <div id="stagedImgList" class="hint" style="margin-top:6px;word-break:break-all;">尚未上传暂存图（也可直接在飞书发图给机器人，自动同步入库微信图床）</div>
+
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">实时审计与 LangGraph 流量日志</span>
+                <div class="row">
+                  <select id="eventsFilterSelect" class="select" style="min-height: 28px; padding: 3px 8px; font-size: 12px;" aria-label="按事件类型筛选">
+                    <option value="all">全部事件</option>
+                  </select>
+                  <button type="button" class="btn btn-sm" id="openMermaidBtn">图拓扑 Mermaid</button>
+                </div>
+              </div>
+              <div class="hint">实时追踪防抖合并、MsgId 去重、LangGraph 节点轨迹、权限分级、沙箱审计、原生 interrupt 审批与微信回调。</div>
+              <div id="eventsBox" class="events-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 3: 商品与审核中心 -->
+        <section id="view-products" class="view-panel" aria-label="商品与审核中心" hidden>
+          <div class="products-grid">
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">店铺全状态商品库</span>
+                <div class="row">
+                  <button type="button" class="btn btn-sm" id="loadCategoriesBtn">已开通类目</button>
+                  <button type="button" class="btn btn-sm btn-primary" id="refreshProductsBtn">刷新商品</button>
+                </div>
+              </div>
+              <div class="row-between">
+                <div class="segmented-tabs" id="productFilterTabs" role="tablist" aria-label="商品状态筛选">
+                  <button type="button" class="seg-btn active" data-pfilter="all" aria-selected="true">全部</button>
+                  <button type="button" class="seg-btn" data-pfilter="online" aria-selected="false">在售</button>
+                  <button type="button" class="seg-btn" data-pfilter="audit_failed" aria-selected="false">审核失败</button>
+                  <button type="button" class="seg-btn" data-pfilter="offline" aria-selected="false">草稿/下架</button>
+                </div>
+                <input id="productSearchInput" class="input" type="search" placeholder="筛选商品名 / ID..." style="width: 180px;" />
+              </div>
+              <div id="staffCategoriesBox" class="sub-card" hidden></div>
+              <div id="staffProductsList" class="product-list">
+                <div class="empty-state">加载中...</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">AI 商品运营助手（自然语言发品 / 改品 / 诊断）</span>
+                <button type="button" class="btn btn-sm" id="resetStaffOpsBtn">重置会话</button>
+              </div>
+              <div class="hint">与飞书私聊完全同源：支持自然语言上下架、缺信息多轮追问、以及结合暂存主图发布新品。</div>
+
+              <div class="staged-zone" id="stagedDropZone">
+                <div class="row-between">
+                  <strong style="font-size: 12.5px;">商品主图暂存区（微信图床）：<span id="stagedImgCount" class="num" style="color: var(--brand-text);">0</span> / 3+ 张</strong>
+                  <div class="row">
+                    <label class="btn btn-xs" for="staffImgFileInput" style="cursor: pointer;">选择图片</label>
+                    <input id="staffImgFileInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden />
+                    <button type="button" class="btn btn-xs" id="clearStagedImgBtn">清空</button>
+                  </div>
+                </div>
+                <div id="stagedImgThumbs" class="staged-thumbs"></div>
+                <div id="stagedImgList" class="hint">支持拖拽或点击选择至少 3 张商品主图上传至微信图床</div>
+              </div>
+
+              <div id="staffOpsChatBox" class="chat-stream ops-chat-box">
+                <div class="hint">试试下方快捷指令，或直接输入商品运营需求。</div>
+              </div>
+
+              <div class="row">
+                <button type="button" class="btn btn-xs quick-ops-btn" data-prompt="查看当前店铺全部商品状态">查看全部商品</button>
+                <button type="button" class="btn btn-xs quick-ops-btn" data-prompt="查看本店已开通的电子数码类目">已开通电子类目</button>
+                <button type="button" class="btn btn-xs quick-ops-btn" data-prompt="我想用已暂存的主图上架一款新电子产品，先帮我看下需要填哪些信息">引导发布新品</button>
+              </div>
+
+              <div class="input-row">
+                <input id="staffOpsInput" class="input" type="text" placeholder="输入商品运营指令，如：诊断审核失败商品 / 把 xx 下架..." />
+                <button type="button" id="staffOpsSendBtn" class="btn btn-primary">发送指令</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 4: 订单履约与营销 (v0.9.0+) -->
+        <section id="view-commerce" class="view-panel" aria-label="订单履约与营销" hidden>
+          <div class="card">
+            <div class="commerce-toolbar">
+              <div class="segmented-tabs" id="commerceSubTabs" role="tablist" aria-label="订单与营销子视图">
+                <button type="button" class="seg-btn active" data-ctab="orders" aria-selected="true">待发货订单</button>
+                <button type="button" class="seg-btn" data-ctab="coupons" aria-selected="false">优惠券管理</button>
+                <button type="button" class="seg-btn" data-ctab="flash" aria-selected="false">限时抢购</button>
+                <button type="button" class="seg-btn" data-ctab="costs" aria-selected="false">SKU 成本与毛利底线</button>
+              </div>
+              <button type="button" class="btn btn-sm btn-primary" id="refreshCommerceBtn">刷新当前列表</button>
+            </div>
+
+            <!-- Orders Tab -->
+            <div id="ctab-orders" class="stack">
+              <div class="row-between">
+                <div class="row">
+                  <select id="orderStatusSelect" class="select" aria-label="订单状态">
+                    <option value="20">待发货 (20)</option>
+                    <option value="30">已发货 (30)</option>
+                    <option value="100">已完成 (100)</option>
+                  </select>
+                  <select id="orderDaysSelect" class="select" aria-label="时间范围">
+                    <option value="7">近 7 天</option>
+                    <option value="3">近 3 天</option>
+                    <option value="1">近 24 小时</option>
+                  </select>
+                </div>
+                <span id="ordersSummaryHint" class="hint">展示最近订单，支持一键发货与商家备注。</span>
+              </div>
+              <div class="table-wrap" role="region" aria-label="订单列表" tabindex="0">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>订单号</th>
+                      <th>商品摘要</th>
+                      <th>金额</th>
+                      <th>收货地区</th>
+                      <th>状态</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ordersTableBody">
+                    <tr><td colspan="6" class="hint">加载中...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Coupons Tab -->
+            <div id="ctab-coupons" class="stack" hidden>
+              <div class="row-between">
+                <select id="couponStatusSelect" class="select" aria-label="优惠券状态">
+                  <option value="2">已生效 (2)</option>
+                  <option value="1">编辑中 (1)</option>
+                  <option value="4">已作废 (4)</option>
+                </select>
+                <span class="hint">受 MarginGuardrail 毛利底线保护的店铺优惠券列表。</span>
+              </div>
+              <div id="couponsList" class="patrol-grid"></div>
+            </div>
+
+            <!-- Flash Sales Tab -->
+            <div id="ctab-flash" class="stack" hidden>
+              <div class="hint">展示限时抢购活动任务，支持一键紧急停止。</div>
+              <div id="flashSalesList" class="patrol-grid"></div>
+            </div>
+
+            <!-- SKU Costs Tab -->
+            <div id="ctab-costs" class="stack" hidden>
+              <div class="row-between">
+                <span class="hint">配置 SKU 成本价与最低毛利率红线，改价或发券跌破底线时系统自动拦截。</span>
+                <button type="button" class="btn btn-sm btn-primary" id="addSkuCostBtn">+ 新增 / 更新成本</button>
+              </div>
+              <div class="table-wrap" role="region" aria-label="SKU 成本表" tabindex="0">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>商品 ID</th>
+                      <th>SKU ID</th>
+                      <th>成本价 (¥)</th>
+                      <th>最低毛利率 (%)</th>
+                      <th>备注</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="costsTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 5: 在线知识库 RAG -->
+        <section id="view-kb" class="view-panel" aria-label="在线知识库 RAG" hidden>
+          <div class="kb-grid">
+            <div class="card">
+              <div class="card-header">
+                <div class="row">
+                  <span class="card-title">商家知识库条目</span>
+                  <span id="kbModeTag" class="badge info">加载中</span>
+                  <span id="kbQuotaTag" class="badge">向量引擎: -</span>
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" id="newKbBtn">+ 新增条目</button>
+              </div>
+              <div class="row">
+                <input id="kbSearchInput" class="input" type="search" placeholder="搜索标题、正文或标签..." style="flex: 1;" />
+                <select id="kbCategoryFilter" class="select" aria-label="按分类筛选">
+                  <option value="all">全部分类</option>
+                </select>
+              </div>
+              <div id="kbList" class="kb-list">
+                <div class="empty-state">加载中...</div>
+              </div>
+            </div>
+
+            <div class="stack">
+              <div class="card">
+                <div class="card-header">
+                  <span class="card-title" id="kbFormTitle">新增知识库条目</span>
+                </div>
+                <div class="stack" style="gap: 9px;">
+                  <div class="row">
+                    <input id="kbDocId" class="input" placeholder="条目 ID（留空自动生成）" style="flex: 1;" />
+                    <input id="kbDocCategory" class="input" placeholder="分类" value="服务说明" style="width: 150px;" />
+                  </div>
+                  <input id="kbDocTitle" class="input" placeholder="标题（例：家政保洁与上门服务预约说明）" />
+                  <input id="kbDocTags" class="input" placeholder="关键词标签（逗号分隔）" />
+                  <textarea id="kbDocContent" class="textarea" placeholder="正文内容（明确计价单位、预约规则、售后边界等）..."></textarea>
+                  <div class="row-between">
+                    <span id="kbSaveHint" class="hint"></span>
+                    <div class="row">
+                      <button type="button" class="btn btn-sm" id="resetKbFormBtn">清空表单</button>
+                      <button type="button" id="kbSaveBtn" class="btn btn-sm btn-primary">保存并同步向量</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <span class="card-title">即时召回试测（Hybrid RRF / BM25）</span>
+                </div>
+                <div class="hint">改完政策后立即输入买家口语问题，验证语义召回排序与耗时。</div>
+                <div class="input-row">
+                  <input id="kbTestQuery" class="input" placeholder="例如：500平别墅保洁多少钱一平？" />
+                  <button type="button" id="kbTestBtn" class="btn btn-primary">测试检索</button>
+                </div>
+                <div id="kbTestResults" class="stack">
+                  <div class="hint">输入问题后点击「测试检索」查看实时召回得分。</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 6: 运营看板与 BI 大脑 -->
+        <section id="view-analytics" class="view-panel" aria-label="运营看板与 BI 大脑" hidden>
+          <div class="kpi-grid" id="analyticsKpiGrid">
+            <div class="kpi-card"><div class="kpi-label">加载中...</div><div class="kpi-value">-</div></div>
           </div>
 
-          <div id="staffOpsChatBox" style="height:290px;overflow-y:auto;background:#0b1220;border:1px solid #1e293b;border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px;">
-            <div class="hint">试试快捷指令或直接输入商品需求，例如：「帮我查一下店铺所有商品」</div>
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">近 7 日 Token 消耗趋势</span>
+                <button type="button" class="btn btn-sm" id="refreshAnalyticsBtn">刷新统计</button>
+              </div>
+              <div id="analyticsTokenChart"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">高频工具调用排行 Top 10</span>
+              </div>
+              <div id="analyticsToolsChart"></div>
+            </div>
           </div>
 
-          <div class="row" style="flex-wrap:wrap;gap:6px;">
-            <button class="btn" onclick="quickStaffOps('查看当前店铺全部商品状态')">查看全部商品</button>
-            <button class="btn" onclick="quickStaffOps('查看本店已开通的电子数码类目')">查看已开通电子类目</button>
-            <button class="btn" onclick="quickStaffOps('我想用已暂存的主图上架一款新电子产品，先帮我看下需要填哪些信息')">引导发布新品</button>
+          <div class="card">
+            <div class="card-header">
+              <div class="row">
+                <span class="card-title">BI 经营大脑与主动巡检</span>
+                <div class="segmented-tabs" id="biSubTabs" role="tablist" aria-label="BI 工具切换">
+                  <button type="button" class="seg-btn active" data-bitab="brief" aria-selected="true">今日经营简报</button>
+                  <button type="button" class="seg-btn" data-bitab="diagnosis" aria-selected="false">商品健康诊断</button>
+                  <button type="button" class="seg-btn" data-bitab="patrol" aria-selected="false">主动巡检 &amp; 静默</button>
+                  <button type="button" class="seg-btn" data-bitab="sql" aria-selected="false">只读 BI SQL</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="bitab-brief" class="stack">
+              <div class="row-between">
+                <span class="hint">融合微信罗盘 T+1 流量成交、资金余额、履约与低库存巡检。</span>
+                <button type="button" class="btn btn-sm btn-primary" id="loadBiBriefBtn">生成今日经营简报</button>
+              </div>
+              <div id="biBriefOutput" class="sub-card md-prose">点击「生成今日经营简报」查看最新经营汇总。</div>
+            </div>
+
+            <div id="bitab-diagnosis" class="stack" hidden>
+              <div class="row-between">
+                <span class="hint">基于罗盘转化、毛利底线与库存水位的全店商品分级诊断（只读分析）。</span>
+                <button type="button" class="btn btn-sm btn-primary" id="loadBiDiagnosisBtn">执行健康诊断</button>
+              </div>
+              <div id="biDiagnosisOutput" class="stack">
+                <div class="hint">点击「执行健康诊断」查看诊断建议。</div>
+              </div>
+            </div>
+
+            <div id="bitab-patrol" class="stack" hidden>
+              <div class="row-between">
+                <span class="hint">巡检超时未发货、低库存与审核失败商品，支持按商品 ID 一键静音或恢复预警。</span>
+                <div class="row">
+                  <button type="button" class="btn btn-sm" id="addMutedAlertBtn">+ 手动静音商品</button>
+                  <button type="button" class="btn btn-sm btn-primary" id="runBiPatrolBtn">立即执行巡检</button>
+                </div>
+              </div>
+              <div id="biPatrolOutput" class="patrol-grid"></div>
+              <div class="stack" style="gap: 6px;">
+                <strong style="font-size: 13px;">已静默巡检预警商品</strong>
+                <div id="mutedAlertsList" class="stack"></div>
+              </div>
+            </div>
+
+            <div id="bitab-sql" class="stack" hidden>
+              <div class="row">
+                <button type="button" class="btn btn-xs bi-sql-preset" data-sql="SELECT state, COUNT(*) AS cnt FROM sessions GROUP BY state ORDER BY cnt DESC">会话状态分布</button>
+                <button type="button" class="btn btn-xs bi-sql-preset" data-sql="SELECT day, total_tokens, prompt_tokens, completion_tokens FROM daily_usage ORDER BY day DESC LIMIT 7">近7日Token明细</button>
+                <button type="button" class="btn btn-xs bi-sql-preset" data-sql="SELECT product_id, sku_id, cost_yuan, min_margin_pct FROM sku_costs ORDER BY updated_at DESC LIMIT 20">SKU成本底线表</button>
+                <button type="button" class="btn btn-xs bi-sql-preset" data-sql="SELECT id, product_id, event_type, status, reason, created_at FROM product_audit_records ORDER BY id DESC LIMIT 15">最近审核记录</button>
+              </div>
+              <div class="input-row">
+                <input id="biSqlInput" class="input mono" value="SELECT state, COUNT(*) AS cnt FROM sessions GROUP BY state ORDER BY cnt DESC" aria-label="只读 SQL 查询" />
+                <button type="button" class="btn btn-primary" id="runBiSqlBtn">执行只读查询</button>
+              </div>
+              <div id="biSqlResult"></div>
+            </div>
           </div>
 
-          <div class="row" style="gap:8px;">
-            <input id="staffOpsInput" type="text" placeholder="输入商品运维指令，如：把开荒保洁下架 / 上架一款240W数据线..." style="flex:1;" onkeydown="if(event.key==='Enter') sendStaffOpsMessage()" />
-            <button id="staffOpsSendBtn" class="btn primary" onclick="sendStaffOpsMessage()">发送指令</button>
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">飞书与手机提醒通道</span>
+                <button type="button" id="notifyTestBtn" class="btn btn-sm btn-primary">发送测试提醒</button>
+              </div>
+              <div id="notifyStatusBox" class="stack"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">Eval 持续评测飞轮</span>
+                <span id="evalBaselineTag" class="badge ok">基准加载中</span>
+              </div>
+              <div class="hint">在任意消息旁点击「沉淀评测」即可脱敏写入 <code>data/custom_badcases.json</code> 防回归。</div>
+              <div id="badcaseList" class="stack" style="max-height: 240px; overflow-y: auto;"></div>
+            </div>
           </div>
-        </div>
-      </div>
+        </section>
+      </main>
     </div>
   </div>
 
-  <div id="debugModal" class="modal-mask" onclick="if(event.target===this) closeDebugModal()">
-    <div class="modal-box">
-      <div class="row" style="justify-content:space-between;">
-        <strong id="debugModalTitle">排错定位快照（已自动脱敏，可直接复制发给开发者/AI 定位问题）</strong>
-        <span class="row">
-          <button class="btn primary" onclick="copyDebugModalText()">一键复制</button>
-          <button class="btn" onclick="closeDebugModal()">关闭</button>
-        </span>
-      </div>
-      <textarea id="debugModalText" readonly></textarea>
+  <!-- Native Dialogs (Top Layer) -->
+  <dialog id="confirmDialog" class="ui-dialog" aria-labelledby="confirmDialogTitle" closedby="any">
+    <div class="dialog-head">
+      <h2 id="confirmDialogTitle" class="dialog-title">确认操作</h2>
+      <button type="button" class="btn btn-xs btn-ghost" data-dialog-close>✕</button>
     </div>
-  </div>
-
-  <script>
-    let selectedStaffBuyer = 'buyer_demo_001';
-    let currentTab = 'buyer';
-    let soundEnabled = true;
-    let lastAlertSignature = '';
-    let lastPendingApprovalIds = '';
-    let firstAlertBuyerId = '';
-    let sessionsById = {};
-    let sharedAudioCtx = null;
-    let repeatReminderTimer = null;
-    let acknowledgedAlertSig = '';
-    const BASE_TITLE = '微信小店智能客服 Agent · LangGraph 双视角工作台';
-    const ADMIN_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
-    const lastRenderSig = {};
-    let toastTimer = null;
-    let pollTimer = null;
-    let isRefreshing = false;
-
-    function showError(msg) {
-      const el = document.getElementById('errorToast');
-      if (!el) return;
-      el.textContent = '⚠️ ' + msg;
-      el.classList.add('show');
-      if (toastTimer) clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => el.classList.remove('show'), 4500);
-    }
-
-    async function apiFetch(url, options = {}) {
-      const headers = Object.assign({}, options.headers || {});
-      if (ADMIN_TOKEN) headers['X-Admin-Token'] = ADMIN_TOKEN;
-      const res = await fetch(url, Object.assign({}, options, { headers }));
-      if (!res.ok) {
-        let detail = `HTTP ${res.status}`;
-        try {
-          const errJson = await res.json();
-          if (errJson && errJson.detail) detail = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
-        } catch {}
-        throw new Error(detail);
-      }
-      return res;
-    }
-
-    // 首次点击页面任意位置自动解锁 Web Audio，防止浏览器静音策略拦截审批提示音
-    function ensureAudioCtx() {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return null;
-      if (!sharedAudioCtx) sharedAudioCtx = new AudioCtx();
-      if (sharedAudioCtx.state === 'suspended') {
-        sharedAudioCtx.resume().catch(() => {});
-      }
-      return sharedAudioCtx;
-    }
-    document.addEventListener('click', () => { ensureAudioCtx(); }, { once: true });
-
-    function escapeHtml(str) {
-      return String(str ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-    }
-
-    function safeRoleClass(role) {
-      return (role === 'buyer' || role === 'ai' || role === 'human_staff') ? role : 'ai';
-    }
-
-    function safeStateClass(state) {
-      return (state === 'AI_ACTIVE' || state === 'WAITING_APPROVAL' || state === 'HUMAN_HANDOFF') ? state : 'AI_ACTIVE';
-    }
-
-    function displayBuyerName(session) {
-      if (!session) return '';
-      return session.remark ? `${session.remark}` : session.buyer_id;
-    }
-
-    function toggleSound() {
-      soundEnabled = !soundEnabled;
-      document.getElementById('soundToggleBtn').textContent = soundEnabled ? '🔔 提示音: 开' : '🔕 提示音: 关';
-      if (soundEnabled) {
-        playHandoffTone();
-        if ('Notification' in window && Notification.permission === 'default') {
-          Notification.requestPermission().catch(() => {});
-        }
-      }
-    }
-
-    function testApprovalSound() {
-      soundEnabled = true;
-      document.getElementById('soundToggleBtn').textContent = '🔔 提示音: 开';
-      playApprovalTone();
-      if ('Notification' in window && Notification.permission === 'default') {
-        Notification.requestPermission().catch(() => {});
-      }
-    }
-
-    // 柔和双音：普通转人工提醒
-    function playHandoffTone() {
-      if (!soundEnabled) return;
-      try {
-        const ctx = ensureAudioCtx();
-        if (!ctx) return;
-        const now = ctx.currentTime;
-        [880, 1174.66].forEach((freq, i) => {
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(freq, now + i * 0.14);
-          gain.gain.setValueAtTime(0.001, now + i * 0.14);
-          gain.gain.exponentialRampToValueAtTime(0.14, now + i * 0.14 + 0.02);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.14 + 0.25);
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start(now + i * 0.14);
-          osc.stop(now + i * 0.14 + 0.28);
-        });
-      } catch {}
-    }
-
-    // 醒目三连上行和弦：高危退款 HITL 审批提醒（更容易在嘈杂环境被人工察觉）
-    function playApprovalTone() {
-      if (!soundEnabled) return;
-      try {
-        const ctx = ensureAudioCtx();
-        if (!ctx) return;
-        const now = ctx.currentTime;
-        [880, 1174.66, 1567.98].forEach((freq, i) => {
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = 'triangle';
-          osc.frequency.setValueAtTime(freq, now + i * 0.13);
-          gain.gain.setValueAtTime(0.001, now + i * 0.13);
-          gain.gain.exponentialRampToValueAtTime(0.18, now + i * 0.13 + 0.02);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.13 + 0.32);
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start(now + i * 0.13);
-          osc.stop(now + i * 0.13 + 0.35);
-        });
-      } catch {}
-    }
-
-    function sendDesktopNotify(title, body) {
-      try {
-        if ('Notification' in window && Notification.permission === 'granted') {
-          const n = new Notification(title, { body });
-          n.onclick = () => {
-            window.focus();
-            jumpToFirstAlert();
-            n.close();
-          };
-        }
-      } catch {}
-    }
-
-    function jumpToFirstAlert() {
-      acknowledgeCurrentAlert();
-      if (firstAlertBuyerId) selectedStaffBuyer = firstAlertBuyerId;
-      switchTab('staff', document.getElementById('tabBtnStaff'));
-    }
-
-    function acknowledgeCurrentAlert() {
-      acknowledgedAlertSig = lastAlertSignature || 'ack';
-      if (repeatReminderTimer) {
-        clearTimeout(repeatReminderTimer);
-        repeatReminderTimer = null;
-      }
-    }
-
-    function switchTab(name, btn) {
-      currentTab = name;
-      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-      document.getElementById('tab-' + name).classList.add('active');
-      if (name === 'kb') {
-        loadKbDocs(true);
-      } else if (name === 'analytics') {
-        loadAnalytics(true);
-      } else if (name === 'products') {
-        loadStaffProducts();
-        loadStagedStaffImages();
-      } else {
-        refreshAll(true);
-      }
-    }
-
-    function stateLabel(s) {
-      if (s === 'AI_ACTIVE') return 'AI托管中';
-      if (s === 'WAITING_APPROVAL') return '等待人工审批';
-      if (s === 'HUMAN_HANDOFF') return '人工接管中';
-      return s;
-    }
-
-    function renderMessages(container, messages, force = false) {
-      const sigKey = 'msg_' + container.id;
-      const sig = JSON.stringify((messages || []).map(m => [m.id, m.role, m.content, m.latency_ms, (m.tool_calls || []).length, (m.graph_trace || []).length]));
-      if (!force && lastRenderSig[sigKey] === sig) return;
-      lastRenderSig[sigKey] = sig;
-
-      const wasAtBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 40;
-      if (!messages.length) {
-        container.innerHTML = '<div class="hint" style="padding:12px;">暂无对话记录，发一条消息试试吧。</div>';
-        return;
-      }
-      container.innerHTML = messages.map(m => {
-        const roleCls = safeRoleClass(m.role);
-        const roleName = roleCls === 'buyer' ? '买家' : (roleCls === 'human_staff' ? '人工客服' : 'AI 客服');
-        const safeId = Number(m.id) || 0;
-        let meta = `<span>#${safeId} · ${roleName} · ${escapeHtml(String(m.created_at || '').slice(11))}</span>`;
-        if (m.tool_calls && m.tool_calls.length) {
-          meta += m.tool_calls.map(t => {
-            const perm = t.permission ? ` [${String(t.permission).split('_')[0]}]` : '';
-            return `<span class="tag tool">Tool: ${escapeHtml(t.tool)}${escapeHtml(perm)}</span>`;
-          }).join('');
-        }
-        if (m.latency_ms) {
-          meta += `<span>${escapeHtml(m.latency_ms)}ms</span>`;
-        }
-        meta += `<button class="debug-btn" title="复制该条消息的上下文、图轨迹和工具详情，方便快速排错定位" onclick="copyMsgDebug(${safeId}, this)">🐛 排错快照</button>`;
-        meta += `<button class="debug-btn" title="将本条对话脱敏沉淀为自动化 Eval 回归测试用例" onclick="promoteMsgToEval(${safeId}, this)">🧪 沉淀评测</button>`;
-        let traceHtml = '';
-        if (m.graph_trace && m.graph_trace.length) {
-          traceHtml = `<div class="trace-line">Graph: ${escapeHtml(m.graph_trace.join(' → '))}</div>`;
-        }
-        return `<div class="msg ${roleCls}">${escapeHtml(m.content)}<div class="meta">${meta}</div>${traceHtml}</div>`;
-      }).join('');
-      if (wasAtBottom) container.scrollTop = container.scrollHeight;
-    }
-
-    async function sendBuyerMsg(textOverride = null, extra = {}) {
-      const buyerId = document.getElementById('buyerIdInput').value.trim() || 'buyer_demo_001';
-      const input = document.getElementById('buyerMsgInput');
-      const btn = document.getElementById('buyerSendBtn');
-      const text = (textOverride !== null ? textOverride : input.value).trim();
-      if (!text && !extra.card_type) return;
-      if (btn) btn.disabled = true;
-      try {
-        await apiFetch('/api/buyer/send', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({buyer_id: buyerId, message: text, ...extra})
-        });
-        if (textOverride === null && !extra.card_type) input.value = '';
-        await loadBuyerMessages(true);
-        await loadEvents();
-      } catch (err) {
-        showError('发送失败：' + err.message);
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    }
-
-    function quickBuyer(text) { sendBuyerMsg(text); }
-
-    function sendProductCard() {
-      sendBuyerMsg('', { card_type: 'product', product_id: 'P002', card_title: 'UPF50+ 冰丝防晒外套' });
-    }
-
-    function sendOrderCard() {
-      sendBuyerMsg('', { card_type: 'order', order_id: 'ORD20261206001', card_title: '重磅 280g 纯棉短袖 T 恤' });
-    }
-
-    function sendImageCard() {
-      sendBuyerMsg('收到的包装边角有点破损，帮我看看怎么处理', {
-        card_type: 'image',
-        vision_summary: '快递外包装纸箱右下角有明显压扁破损，内部防晒外套塑料袋完好未见污渍'
-      });
-    }
-
-    async function sendBurst() {
-      await sendBuyerMsg('在吗？');
-      setTimeout(() => sendBuyerMsg('帮我查一下我昨天买的衣服发货了没有'), 600);
-    }
-
-    async function loadBuyerMessages(force = false) {
-      const buyerId = document.getElementById('buyerIdInput').value.trim() || 'buyer_demo_001';
-      const res = await apiFetch('/api/staff/sessions/' + encodeURIComponent(buyerId) + '/messages');
-      const data = await res.json();
-      const tag = document.getElementById('buyerStateTag');
-      const stCls = safeStateClass(data.session.state);
-      tag.className = 'tag ' + stCls;
-      tag.textContent = stateLabel(data.session.state);
-      renderMessages(document.getElementById('buyerChat'), data.messages, force);
-    }
-
-    function renderMemories(memories, force = false) {
-      const el = document.getElementById('memoryList');
-      const sig = JSON.stringify((memories || []).map(m => [m.slot_key, m.value, m.updated_at, m.source]));
-      if (!force && lastRenderSig['memories'] === sig) return;
-      lastRenderSig['memories'] = sig;
-
-      if (!memories || !memories.length) {
-        el.innerHTML = '<div class="hint">暂无长期业务槽位（买家提到房屋面积/尺码/预约时间/发票偏好后会自动沉淀，30天自动过期）。</div>';
-        return;
-      }
-      el.innerHTML = memories.map(m => `
-        <div class="mem-item">
-          <div>
-            <strong>${escapeHtml(m.slot_label)}</strong>：${escapeHtml(m.value)}
-            <div style="font-size:10.5px;color:#64748b;">更新 ${escapeHtml(String(m.updated_at).slice(0, 10))} · 来源 ${escapeHtml(m.source)}</div>
-          </div>
-          <button class="btn" style="padding:3px 7px;" data-slot-key="${escapeHtml(m.slot_key)}" onclick="deleteMemorySlotEl(this)">删除</button>
-        </div>
-      `).join('');
-    }
-
-    async function addMemorySlot() {
-      if (!selectedStaffBuyer) return;
-      const slotKey = prompt('请输入槽位键（可选：house_area / preferred_size / booking_time_pref / invoice_pref / interested_product / service_requirement）：', 'house_area');
-      if (!slotKey) return;
-      const val = prompt(`请输入「${slotKey}」的客观业务偏好值（严禁输入手机号/门牌号等敏感隐私）：`, '');
-      if (!val) return;
-      try {
-        await apiFetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/memories', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({slot_key: slotKey.trim(), value: val.trim()})
-        });
-        await loadStaffOverview(true);
-      } catch (err) {
-        alert('保存失败：' + err.message);
-      }
-    }
-
-    async function deleteMemorySlotEl(btn) {
-      const slotKey = btn && btn.dataset ? btn.dataset.slotKey : '';
-      if (!selectedStaffBuyer || !slotKey) return;
-      try {
-        await apiFetch(`/api/staff/sessions/${encodeURIComponent(selectedStaffBuyer)}/memories/${encodeURIComponent(slotKey)}`, {
-          method: 'DELETE'
-        });
-        await loadStaffOverview(true);
-      } catch (err) {
-        showError('删除记忆失败：' + err.message);
-      }
-    }
-
-    async function loadStaffOverview(force = false) {
-      const res = await apiFetch('/api/staff/sessions');
-      const data = await res.json();
-      const modeBadge = document.getElementById('modeBadge');
-      modeBadge.className = 'badge ' + (data.channel_mode === 'wechat_live' ? 'live' : 'mock');
-      modeBadge.textContent = data.channel_mode === 'wechat_live' ? '微信小店 LIVE 模式' : '本地 MOCK 演示模式';
-
-      const llmBadge = document.getElementById('llmBadge');
-      llmBadge.className = 'badge ' + (data.llm_configured ? 'live' : 'mock');
-      llmBadge.textContent = data.llm_configured ? `LLM: ${data.llm_model}` : 'LLM: 规则降级模式';
-
-      const used = (data.daily_usage && data.daily_usage.total_tokens) || 0;
-      const budget = data.daily_token_budget || 0;
-      const usageBadge = document.getElementById('usageBadge');
-      usageBadge.textContent = budget ? `今日Token: ${used.toLocaleString()} / ${(budget / 1000).toFixed(0)}k` : `今日Token: ${used}`;
-      usageBadge.className = 'badge ' + (data.budget_exceeded ? 'warn' : '');
-
-      const pendingCount = data.pending_approvals.length;
-      const pendingBadge = document.getElementById('pendingBadge');
-      pendingBadge.textContent = `待审批: ${pendingCount}`;
-      pendingBadge.className = 'badge ' + (pendingCount > 0 ? 'WAITING_APPROVAL' : '');
-
-      const handoffSessions = data.sessions.filter(s => s.state === 'HUMAN_HANDOFF');
-      const unreadAlertSessions = data.sessions.filter(s => s.state !== 'AI_ACTIVE' || s.unread_count > 0);
-      const totalAlertCount = handoffSessions.length + pendingCount;
-
-      const handoffBadge = document.getElementById('handoffBadge');
-      handoffBadge.textContent = `待人工: ${handoffSessions.length}`;
-      handoffBadge.className = 'badge ' + (handoffSessions.length > 0 ? 'HUMAN_HANDOFF' : '');
-
-      const tabBadge = document.getElementById('staffTabBadge');
-      if (totalAlertCount > 0) {
-        tabBadge.style.display = 'inline-block';
-        tabBadge.textContent = totalAlertCount;
-      } else {
-        tabBadge.style.display = 'none';
-      }
-
-      const banner = document.getElementById('alertBanner');
-      const pendingIdsStr = data.pending_approvals.map(a => a.id).join(',');
-
-      if (totalAlertCount > 0) {
-        const parts = [];
-        if (pendingCount > 0) {
-          parts.push(`💰 ${pendingCount} 笔高危退款等待人工审批`);
-        }
-        if (handoffSessions.length > 0) {
-          const who = displayBuyerName(handoffSessions[0]);
-          parts.push(`🙋 ${handoffSessions.length} 个会话已转人工接管（${who}：${handoffSessions[0].handoff_reason || '等待人工回复'}）`);
-        }
-        document.getElementById('alertBannerText').textContent = '🔔 注意：' + parts.join(' ｜ ');
-        banner.classList.add('show');
-        firstAlertBuyerId = (data.pending_approvals[0] && data.pending_approvals[0].buyer_id) || (handoffSessions[0] && handoffSessions[0].buyer_id) || '';
-        document.title = pendingCount > 0
-          ? `【💰待审批(${pendingCount})】${BASE_TITLE}`
-          : `【🔔待人工(${handoffSessions.length})】${BASE_TITLE}`;
-
-        const sig = unreadAlertSessions.map(s => `${s.buyer_id}:${s.state}:${s.unread_count}`).join('|') + '#' + pendingIdsStr;
-        const isFirstLoad = !lastAlertSignature;
-        if (!isFirstLoad && sig !== lastAlertSignature && sig !== acknowledgedAlertSig) {
-          if (pendingIdsStr && pendingIdsStr !== lastPendingApprovalIds) {
-            playApprovalTone();
-            sendDesktopNotify('💰 高危退款待人工审批', parts.join('；'));
-            // 仅针对新到的审批单：60 秒后温和复响 1 次即停，绝不无限循环扰民
-            if (repeatReminderTimer) clearTimeout(repeatReminderTimer);
-            const expectedIds = pendingIdsStr;
-            repeatReminderTimer = setTimeout(() => {
-              repeatReminderTimer = null;
-              if (soundEnabled && lastPendingApprovalIds === expectedIds && acknowledgedAlertSig !== sig) {
-                playApprovalTone();
-              }
-            }, 60000);
-          } else {
-            playHandoffTone();
-            sendDesktopNotify('🔔 微信小店人工客服提醒', parts.join('；'));
-          }
-        }
-        lastAlertSignature = sig;
-        lastPendingApprovalIds = pendingIdsStr;
-      } else {
-        banner.classList.remove('show');
-        document.title = BASE_TITLE;
-        lastAlertSignature = 'none';
-        lastPendingApprovalIds = '';
-        acknowledgedAlertSig = '';
-        if (repeatReminderTimer) {
-          clearTimeout(repeatReminderTimer);
-          repeatReminderTimer = null;
-        }
-      }
-
-      sessionsById = {};
-      data.sessions.forEach(s => { sessionsById[s.buyer_id] = s; });
-
-      const sortedSessions = [...data.sessions].sort((a, b) => {
-        const pa = (a.state === 'WAITING_APPROVAL' ? 4 : (a.state === 'HUMAN_HANDOFF' ? 2 : 0)) + (a.unread_count > 0 ? 1 : 0);
-        const pb = (b.state === 'WAITING_APPROVAL' ? 4 : (b.state === 'HUMAN_HANDOFF' ? 2 : 0)) + (b.unread_count > 0 ? 1 : 0);
-        if (pa !== pb) return pb - pa;
-        return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
-      });
-
-      const listEl = document.getElementById('sessionList');
-      const sessionSig = selectedStaffBuyer + '||' + JSON.stringify(sortedSessions.map(s => [s.buyer_id, s.state, s.unread_count, s.remark, s.thread_epoch, s.last_message]));
-      if (force || lastRenderSig['sessions'] !== sessionSig) {
-        lastRenderSig['sessions'] = sessionSig;
-        if (!sortedSessions.length) {
-          listEl.innerHTML = '<div class="hint">暂无会话</div>';
-        } else {
-          listEl.innerHTML = sortedSessions.map(s => {
-            const needs = s.state !== 'AI_ACTIVE' || s.unread_count > 0;
-            const unreadHtml = s.unread_count > 0 ? `<span class="unread-dot">${Number(s.unread_count) || 0}</span>` : '';
-            const title = s.remark ? escapeHtml(s.remark) : escapeHtml(s.buyer_id);
-            const subId = s.remark ? `<div style="font-size:11px;color:#64748b;margin-top:2px;">ID: ${escapeHtml(s.buyer_id)} · 轮次e${Number(s.thread_epoch) || 1}</div>` : `<div style="font-size:11px;color:#64748b;margin-top:2px;">线程 e${Number(s.thread_epoch) || 1}</div>`;
-            const stCls = safeStateClass(s.state);
-            return `
-            <div class="session-item ${s.buyer_id === selectedStaffBuyer ? 'active' : ''} ${needs ? 'needs-human' : ''}" data-buyer-id="${escapeHtml(s.buyer_id)}" onclick="selectStaffBuyerEl(this)">
-              <div class="row" style="justify-content:space-between;">
-                <strong style="font-size:13px;max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${title}</strong>
-                <span class="row" style="gap:4px;">
-                  ${unreadHtml}
-                  <span class="tag ${stCls}">${escapeHtml(stateLabel(s.state))}</span>
-                </span>
-              </div>
-              ${subId}
-              <div class="session-preview">${escapeHtml(s.last_message || '暂无消息')}</div>
-            </div>
-          `;
-          }).join('');
-        }
-      }
-
-      const appEl = document.getElementById('approvalList');
-      const approvalSig = JSON.stringify(data.all_approvals.map(a => [a.id, a.status, a.decision_note, a.decided_at]));
-      if (force || lastRenderSig['approvals'] !== approvalSig) {
-        lastRenderSig['approvals'] = approvalSig;
-        if (!data.all_approvals.length) {
-          appEl.innerHTML = '<div class="hint">暂无审批记录（在模拟买家端点击「触发HITL审批」可体验 LangGraph 原生中断与恢复）</div>';
-        } else {
-          appEl.innerHTML = data.all_approvals.map(a => {
-            const safeAid = Number(a.id) || 0;
-            const p = a.payload || {};
-            const metaLine = [
-              p.aftersale_order_id ? `售后单: ${escapeHtml(p.aftersale_order_id)}` : '',
-              p.order_id ? `订单: ${escapeHtml(p.order_id)}` : '',
-              p.amount ? `金额: ¥${Number(p.amount).toFixed(2)}` : ''
-            ].filter(Boolean).join(' ｜ ');
-            return `
-            <div class="approval-card ${a.status === 'PENDING' ? 'pending' : ''}">
-              <div class="row" style="justify-content:space-between;margin-bottom:6px;">
-                <strong>工单 #${safeAid} · ${escapeHtml(a.action_type)}</strong>
-                <span class="tag ${a.status === 'PENDING' ? 'WAITING_APPROVAL' : (a.status === 'ESCALATED' || a.status === 'FAILED' ? 'HUMAN_HANDOFF' : 'AI_ACTIVE')}">${escapeHtml(a.status)}</span>
-              </div>
-              <div>${escapeHtml(a.summary)}</div>
-              ${metaLine ? `<div style="font-size:11.5px;color:#fbbf24;margin-top:4px;">${metaLine}</div>` : ''}
-              ${a.status === 'PENDING' ? `
-                <div class="row" style="margin-top:8px;">
-                  <button class="btn ok" onclick="decideApproval(${safeAid}, 'APPROVE', '', this)">✅ 同意并执行</button>
-                  <button class="btn danger" onclick="decideApprovalWithNote(${safeAid}, 'REJECT', this)">❌ 拒绝</button>
-                  <button class="btn warn" onclick="decideApproval(${safeAid}, 'ESCALATE', '', this)">💬 转人工沟通</button>
-                </div>
-              ` : `<div class="hint" style="margin-top:6px;">处理结果：${escapeHtml(a.decision_note)} (${escapeHtml(a.decided_at)})</div>`}
-            </div>
-          `;
-          }).join('');
-        }
-      }
-
-      renderBookings(data.bookings || [], force);
-
-      if (selectedStaffBuyer) {
-        const msgRes = await apiFetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/messages');
-        const msgData = await msgRes.json();
-        const s = msgData.session;
-        const label = s.remark ? `${s.remark} (${selectedStaffBuyer.slice(0, 10)}…)` : selectedStaffBuyer;
-        document.getElementById('staffHeader').textContent = `当前会话：${label} (${stateLabel(s.state)})`;
-        const reasonPart = s.handoff_reason ? `触发原因：${s.handoff_reason}` : '当前由 AI 正常托管';
-        const notePart = s.note ? ` ｜ 客户备忘：${s.note}` : '';
-        document.getElementById('staffReason').textContent = reasonPart + notePart;
-        renderMessages(document.getElementById('staffChat'), msgData.messages, force);
-        renderMemories(msgData.memories || [], force);
-      }
-    }
-
-    function selectStaffBuyerEl(el) {
-      const buyerId = el && el.dataset ? el.dataset.buyerId : '';
-      if (!buyerId) return;
-      selectedStaffBuyer = buyerId;
-      loadStaffOverview(true);
-    }
-
-    async function sendStaffReply() {
-      const input = document.getElementById('staffReplyInput');
-      const btn = document.getElementById('staffSendBtn');
-      const text = input.value.trim();
-      if (!text || !selectedStaffBuyer) return;
-      const autoPause = document.getElementById('autoPauseChk').checked;
-      if (btn) btn.disabled = true;
-      try {
-        await apiFetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/reply', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({message: text, auto_pause_ai: autoPause})
-        });
-        input.value = '';
-        await refreshAll(true);
-      } catch (err) {
-        showError('人工发送失败：' + err.message);
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    }
-
-    async function changeSessionState(state) {
-      if (!selectedStaffBuyer) return;
-      const notifyBuyer = document.getElementById('notifyResumeChk').checked;
-      try {
-        await apiFetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/state', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            state,
-            reason: state === 'HUMAN_HANDOFF' ? '人工主动接管' : '',
-            notify_buyer: notifyBuyer
-          })
-        });
-        await refreshAll(true);
-      } catch (err) {
-        showError('切换状态失败：' + err.message);
-      }
-    }
-
-    async function editSessionRemark() {
-      if (!selectedStaffBuyer) return;
-      const cur = sessionsById[selectedStaffBuyer] || {};
-      const remark = prompt(`给客户「${selectedStaffBuyer}」设置备注名（留空可清除）：`, cur.remark || '');
-      if (remark === null) return;
-      const note = prompt(`可选：填写客户备忘信息（如需求/好友身份）：`, cur.note || '');
-      if (note === null) return;
-      try {
-        await apiFetch('/api/staff/sessions/' + encodeURIComponent(selectedStaffBuyer) + '/remark', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({remark, note})
-        });
-        await refreshAll(true);
-      } catch (err) {
-        showError('更新备注失败：' + err.message);
-      }
-    }
-
-    async function resetSession(buyerId) {
-      if (!buyerId) return;
-      if (!confirm(`确定归档并清空「${buyerId}」的短期对话吗？\n\n原记录会自动备份到本机 data/archives/，并切换到全新的 LangGraph 线程。`)) return;
-      const clearLongTerm = confirm('是否同时清空该客户的「长期业务偏好记忆」？\n\n点「确定」= 彻底重置（模拟全新陌生客户）\n点「取消」= 保留长期业务偏好（模拟老客复购）');
-      try {
-        const res = await apiFetch('/api/staff/sessions/' + encodeURIComponent(buyerId) + '/reset', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({clear_long_term: clearLongTerm})
-        });
-        const data = await res.json();
-        alert(
-          `已归档 ${data.deleted_messages} 条消息` +
-          (data.archive_file ? `至：\n${data.archive_file}` : '') +
-          `\n已切换至新线程 e${data.session.thread_epoch}` +
-          (clearLongTerm ? `（并清空 ${data.cleared_long_term_memories} 条长期记忆）` : '（已保留长期业务偏好）')
-        );
-        await refreshAll(true);
-      } catch (err) {
-        showError('归档重置失败：' + err.message);
-      }
-    }
-
-    async function decideApproval(id, decision, note = '', btn = null) {
-      const card = btn ? btn.closest('.approval-card') : null;
-      const buttons = card ? Array.from(card.querySelectorAll('button')) : (btn ? [btn] : []);
-      buttons.forEach(b => { b.disabled = true; });
-      try {
-        await apiFetch(`/api/staff/approvals/${id}/decide`, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({decision, note})
-        });
-        await refreshAll(true);
-      } catch (err) {
-        showError('审批执行失败：' + err.message);
-        buttons.forEach(b => { b.disabled = false; });
-      }
-    }
-
-    async function decideApprovalWithNote(id, decision, btn = null) {
-      const note = prompt('请输入拒绝原因（留空则使用默认礼貌模板）：', '商品已发出，建议签收拒收或联系人工进一步核实');
-      if (note === null) return;
-      await decideApproval(id, decision, note, btn);
-    }
-
-    async function copyTextOrOpenModal(text, title, btn) {
-      try {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          await navigator.clipboard.writeText(text);
-          if (btn) {
-            const old = btn.textContent;
-            btn.textContent = '✅ 已复制';
-            setTimeout(() => { btn.textContent = old; }, 1800);
-          }
-          return;
-        }
-      } catch {}
-      document.getElementById('debugModalTitle').textContent = title;
-      const ta = document.getElementById('debugModalText');
-      ta.value = text;
-      document.getElementById('debugModal').classList.add('show');
-      ta.focus();
-      ta.select();
-    }
-
-    function closeDebugModal() {
-      document.getElementById('debugModal').classList.remove('show');
-    }
-
-    async function copyDebugModalText() {
-      const ta = document.getElementById('debugModalText');
-      ta.select();
-      try { await navigator.clipboard.writeText(ta.value); } catch { document.execCommand('copy'); }
-      closeDebugModal();
-    }
-
-    async function copyMsgDebug(msgId, btn) {
-      try {
-        const res = await apiFetch('/api/debug/message/' + msgId);
-        const data = await res.json();
-        await copyTextOrOpenModal(data.copy_text, `消息 #${msgId} 排错定位快照`, btn);
-      } catch (err) {
-        showError('导出排错快照失败：' + err.message);
-      }
-    }
-
-    async function copySessionDebug(btn) {
-      if (!selectedStaffBuyer) return;
-      try {
-        const res = await apiFetch('/api/debug/session/' + encodeURIComponent(selectedStaffBuyer) + '/snapshot?limit=12');
-        const data = await res.json();
-        await copyTextOrOpenModal(data.copy_text, `会话「${data.remark || data.buyer_id_masked}」排错定位快照`, btn);
-      } catch (err) {
-        showError('导出会话快照失败：' + err.message);
-      }
-    }
-
-    async function promoteMsgToEval(msgId, btn) {
-      const note = prompt(`将消息 #${msgId} 脱敏沉淀为 Eval 回归用例（可填写简短期望备注，留空直接保存）：`, '');
-      if (note === null) return;
-      const mustStr = prompt('可选：回复中必须包含的关键词（逗号分隔，可留空）：', '');
-      if (mustStr === null) return;
-      const notStr = prompt('可选：回复中严禁出现的词（逗号分隔，例如 99500,已转人工，可留空）：', '');
-      if (notStr === null) return;
-      try {
-        await apiFetch(`/api/debug/message/${msgId}/promote-eval`, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            category: 'presales_and_card',
-            expected_must_contain: mustStr.split(/[,，]/).map(s => s.trim()).filter(Boolean),
-            expected_must_not_contain: notStr.split(/[,，]/).map(s => s.trim()).filter(Boolean),
-            note: note.trim()
-          })
-        });
-        if (btn) {
-          const old = btn.textContent;
-          btn.textContent = '✅ 已入库';
-          setTimeout(() => { btn.textContent = old; }, 2000);
-        }
-      } catch (err) {
-        showError('沉淀评测用例失败：' + err.message);
-      }
-    }
-
-    // ---------------- 上门预约 / 定制报价工单 ----------------
-    let bookingsById = {};
-
-    function bookingStatusLabel(st) {
-      if (st === 'DRAFT') return '待确认报价';
-      if (st === 'CONFIRMED') return '已确认排期';
-      if (st === 'COMPLETED') return '已完成';
-      if (st === 'CANCELLED') return '已取消';
-      return st;
-    }
-
-    function renderBookings(bookings, force = false) {
-      const el = document.getElementById('bookingList');
-      if (!el) return;
-      const sig = JSON.stringify((bookings || []).map(b => [b.id, b.status, b.house_area, b.house_type, b.district, b.preferred_time, b.special_notes, b.staff_quote, b.updated_at]));
-      if (!force && lastRenderSig['bookings'] === sig) return;
-      lastRenderSig['bookings'] = sig;
-
-      bookingsById = {};
-      (bookings || []).forEach(b => { bookingsById[b.id] = b; });
-
-      if (!bookings || !bookings.length) {
-        el.innerHTML = '<div class="hint">暂无上门预约草稿（买家提到面积/别墅/区县/时间会自动生成）</div>';
-        return;
-      }
-      el.innerHTML = bookings.map(b => {
-        const safeBid = Number(b.id) || 0;
-        const who = b.buyer_remark ? `${b.buyer_remark} (${String(b.buyer_id).slice(0, 8)}…)` : b.buyer_id;
-        const details = [
-          b.district ? `区域：${b.district}` : '',
-          b.house_type ? `房型：${b.house_type}` : '',
-          b.house_area ? `面积：${b.house_area}` : '',
-          b.preferred_time ? `时间：${b.preferred_time}` : '',
-        ].filter(Boolean).join(' ｜ ');
-        const tagCls = b.status === 'DRAFT' ? 'WAITING_APPROVAL' : (b.status === 'CONFIRMED' ? 'AI_ACTIVE' : 'HUMAN_HANDOFF');
-        return `
-          <div class="booking-card ${b.status === 'DRAFT' ? 'draft' : ''}">
-            <div class="row" style="justify-content:space-between;margin-bottom:5px;">
-              <strong>预约 #${safeBid} · ${escapeHtml(b.service_type)}</strong>
-              <span class="tag ${tagCls}">${escapeHtml(bookingStatusLabel(b.status))}</span>
-            </div>
-            <div style="font-size:11.5px;color:#93c5fd;">客户：${escapeHtml(who)}</div>
-            ${details ? `<div style="margin-top:4px;">${escapeHtml(details)}</div>` : ''}
-            ${b.special_notes ? `<div style="font-size:11.5px;color:#fbbf24;margin-top:3px;">附加项：${escapeHtml(b.special_notes)}</div>` : ''}
-            ${b.staff_quote ? `<div style="font-size:12px;color:#34d399;margin-top:3px;">报价：${escapeHtml(b.staff_quote)} ${b.staff_note ? '· ' + escapeHtml(b.staff_note) : ''}</div>` : ''}
-            <div class="row" style="margin-top:7px;">
-              ${b.status === 'DRAFT' ? `<button class="btn ok" onclick="confirmBookingPrompt(${safeBid})">✅ 报价并确认通知</button>` : ''}
-              ${b.status === 'CONFIRMED' ? `<button class="btn primary" onclick="updateBookingStatus(${safeBid}, 'COMPLETED', false)">✔️ 标记完成</button>` : ''}
-              ${b.status !== 'CANCELLED' && b.status !== 'COMPLETED' ? `<button class="btn" onclick="updateBookingStatus(${safeBid}, 'CANCELLED', false)">取消</button>` : ''}
-            </div>
-          </div>
-        `;
-      }).join('');
-    }
-
-    async function confirmBookingPrompt(bookingId) {
-      const b = bookingsById[bookingId] || {};
-      const quote = prompt('请输入人工核算报价（如 ¥1680，上门勘察后多退少补）：', b.staff_quote || '¥199 基础价（现场复核报价）');
-      if (quote === null) return;
-      const timeStr = prompt('请确认上门时间：', b.preferred_time || '待进一步确认');
-      if (timeStr === null) return;
-      const note = prompt('可选备注（如安排2名保洁师携带除胶工具）：', b.staff_note || '');
-      if (note === null) return;
-      const notify = confirm('是否立即将确认报价与排期发送给买家（并同步写入 AI 记忆）？');
-      try {
-        await apiFetch(`/api/staff/bookings/${bookingId}`, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            status: 'CONFIRMED',
-            staff_quote: quote.trim(),
-            preferred_time: timeStr.trim(),
-            staff_note: note.trim(),
-            notify_buyer: notify
-          })
-        });
-        await refreshAll(true);
-      } catch (err) {
-        showError('确认预约失败：' + err.message);
-      }
-    }
-
-    async function updateBookingStatus(bookingId, status, notifyBuyer = false) {
-      try {
-        await apiFetch(`/api/staff/bookings/${bookingId}`, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ status, notify_buyer: notifyBuyer })
-        });
-        await refreshAll(true);
-      } catch (err) {
-        showError('更新预约状态失败：' + err.message);
-      }
-    }
-
-    async function createManualBooking() {
-      const buyerId = selectedStaffBuyer || 'buyer_demo_001';
-      const area = prompt(`为客户「${buyerId}」新建预约单 - 房屋面积（如 约 120 ㎡）：`, '约 120 ㎡');
-      if (area === null) return;
-      const htype = prompt('房型（如 普通住宅 / 别墅 / 复式）：', '普通住宅');
-      if (htype === null) return;
-      const dist = prompt('所在区县（不填具体门牌号，如 朝阳区）：', '');
-      if (dist === null) return;
-      const prefTime = prompt('期望上门时间（如 周末上午）：', '周末上午');
-      if (prefTime === null) return;
-      try {
-        await apiFetch(`/api/staff/sessions/${encodeURIComponent(buyerId)}/bookings`, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            service_type: '开荒保洁',
-            house_area: area.trim(),
-            house_type: htype.trim(),
-            district: dist.trim(),
-            preferred_time: prefTime.trim()
-          })
-        });
-        await refreshAll(true);
-      } catch (err) {
-        showError('新建预约单失败：' + err.message);
-      }
-    }
-
-    // ---------------- 在线知识库管理 ----------------
-    let kbDocsById = {};
-    let editingKbId = '';
-
-    async function loadKbDocs(force = false) {
-      try {
-        const res = await apiFetch('/api/staff/kb');
-        const data = await res.json();
-        document.getElementById('kbModeTag').textContent = data.rag_mode || 'bm25';
-        const q = data.embed_quota || {};
-        if (!q.enabled) {
-          document.getElementById('kbQuotaTag').textContent = '纯 BM25 本地模式';
-        } else if (q.unlimited || q.quota_guarded === false) {
-          document.getElementById('kbQuotaTag').textContent = q.circuit_open
-            ? '本地向量 · 降级熔断中'
-            : '本地向量 · 无限额度';
-        } else {
-          document.getElementById('kbQuotaTag').textContent = `云端额度: ${q.calls_used}/${q.calls_limit} 次/日`;
-        }
-
-        kbDocsById = {};
-        (data.docs || []).forEach(d => { kbDocsById[d.id] = d; });
-
-        const el = document.getElementById('kbList');
-        if (!data.docs || !data.docs.length) {
-          el.innerHTML = '<div class="hint">知识库为空，请点击右上角「+ 新增条目」。</div>';
-          return;
-        }
-        el.innerHTML = data.docs.map(d => {
-          const tagsHtml = (d.tags || []).map(t => `<span class="pill-tag">${escapeHtml(t)}</span>`).join('');
-          return `
-            <div class="kb-item ${d.id === editingKbId ? 'active' : ''}">
-              <div class="row" style="justify-content:space-between;margin-bottom:5px;">
-                <strong>${escapeHtml(d.title)}</strong>
-                <span class="row" style="gap:5px;">
-                  <span class="tag perm">${escapeHtml(d.category || '通用')}</span>
-                  <button class="btn" style="padding:3px 8px;" data-doc-id="${escapeHtml(d.id)}" onclick="editKbDocEl(this)">编辑</button>
-                  <button class="btn danger" style="padding:3px 8px;" data-doc-id="${escapeHtml(d.id)}" onclick="deleteKbDocEl(this)">删除</button>
-                </span>
-              </div>
-              <div style="font-size:11px;color:#64748b;margin-bottom:4px;">ID: ${escapeHtml(d.id)}</div>
-              <div style="font-size:12.5px;color:#cbd5e1;line-height:1.5;">${escapeHtml(d.content)}</div>
-              <div style="margin-top:5px;">${tagsHtml}</div>
-            </div>
-          `;
-        }).join('');
-      } catch (err) {
-        showError('加载知识库失败：' + err.message);
-      }
-    }
-
-    function resetKbForm() {
-      editingKbId = '';
-      document.getElementById('kbFormTitle').textContent = '新增知识库条目';
-      document.getElementById('kbDocId').value = '';
-      document.getElementById('kbDocId').disabled = false;
-      document.getElementById('kbDocCategory').value = '服务说明';
-      document.getElementById('kbDocTitle').value = '';
-      document.getElementById('kbDocTags').value = '';
-      document.getElementById('kbDocContent').value = '';
-      document.getElementById('kbSaveHint').textContent = '';
-      loadKbDocs();
-    }
-
-    function editKbDocEl(btn) {
-      const id = btn && btn.dataset ? btn.dataset.docId : '';
-      const doc = kbDocsById[id];
-      if (!doc) return;
-      editingKbId = id;
-      document.getElementById('kbFormTitle').textContent = `编辑条目：${id}`;
-      document.getElementById('kbDocId').value = doc.id || '';
-      document.getElementById('kbDocId').disabled = true;
-      document.getElementById('kbDocCategory').value = doc.category || '';
-      document.getElementById('kbDocTitle').value = doc.title || '';
-      document.getElementById('kbDocTags').value = (doc.tags || []).join(', ');
-      document.getElementById('kbDocContent').value = doc.content || '';
-      document.getElementById('kbSaveHint').textContent = '';
-      loadKbDocs();
-    }
-
-    async function saveKbDoc() {
-      const btn = document.getElementById('kbSaveBtn');
-      const id = document.getElementById('kbDocId').value.trim();
-      const title = document.getElementById('kbDocTitle').value.trim();
-      const category = document.getElementById('kbDocCategory').value.trim() || '通用政策';
-      const tags = document.getElementById('kbDocTags').value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
-      const content = document.getElementById('kbDocContent').value.trim();
-      if (!title || !content) {
-        showError('请填写知识库标题和正文内容');
-        return;
-      }
-      if (btn) btn.disabled = true;
-      try {
-        const res = await apiFetch('/api/staff/kb', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ id, title, category, tags, content })
-        });
-        const data = await res.json();
-        editingKbId = data.doc.id;
-        document.getElementById('kbDocId').value = data.doc.id;
-        document.getElementById('kbDocId').disabled = true;
-        const sync = data.sync || {};
-        let syncMsg = '✅ 已保存（本地 BM25 实时生效）';
-        if (sync.enabled) {
-          if (sync.quota_exceeded) {
-            syncMsg = '⚠️ 已保存（云端配额已满，自动降级 BM25）';
-          } else if (sync.error) {
-            syncMsg = `⚠️ 规则已保存，但向量同步失败（已降级 BM25）：${sync.error}`;
-          } else {
-            syncMsg = `✅ 已保存，增量同步 ${sync.synced} 条向量`;
-          }
-        }
-        document.getElementById('kbSaveHint').textContent = syncMsg;
-        await loadKbDocs(true);
-      } catch (err) {
-        showError('保存知识库失败：' + err.message);
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    }
-
-    async function deleteKbDocEl(btn) {
-      const id = btn && btn.dataset ? btn.dataset.docId : '';
-      if (!id || !confirm(`确定删除知识库条目「${id}」吗？`)) return;
-      try {
-        await apiFetch('/api/staff/kb/' + encodeURIComponent(id), { method: 'DELETE' });
-        if (editingKbId === id) resetKbForm();
-        else await loadKbDocs(true);
-      } catch (err) {
-        showError('删除知识库条目失败：' + err.message);
-      }
-    }
-
-    async function runKbSearchTest() {
-      const q = document.getElementById('kbTestQuery').value.trim();
-      const btn = document.getElementById('kbTestBtn');
-      const box = document.getElementById('kbTestResults');
-      if (!q) return;
-      if (btn) btn.disabled = true;
-      try {
-        const res = await apiFetch('/api/staff/kb/test', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ query: q, top_k: 3 })
-        });
-        const data = await res.json();
-        const hits = data.hits || [];
-        if (!hits.length) {
-          box.innerHTML = '<div class="hint">未召回匹配条目。</div>';
-          return;
-        }
-        box.innerHTML = `<div class="hint">检索模式：<strong>${escapeHtml(data.rag_mode)}</strong> ｜ 耗时：<strong>${escapeHtml(data.latency_ms)}ms</strong></div>` +
-          hits.map((h, idx) => `
-            <div class="kb-item">
-              <div class="row" style="justify-content:space-between;">
-                <strong>#${idx + 1} ${escapeHtml(h.title)}</strong>
-                <span class="tag AI_ACTIVE">${escapeHtml(h.retrieval)} · score=${escapeHtml(h.score)}</span>
-              </div>
-              <div style="font-size:12px;color:#cbd5e1;margin-top:4px;">${escapeHtml(h.content)}</div>
-            </div>
-          `).join('');
-        await loadKbDocs();
-      } catch (err) {
-        showError('检索试测失败：' + err.message);
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    }
-
-    // ---------------- 运营数据看板 & 手机提醒 & Eval 飞轮 ----------------
-    async function loadAnalytics(force = false) {
-      try {
-        const [anaRes, bcRes] = await Promise.all([
-          apiFetch('/api/staff/analytics?days=7'),
-          apiFetch('/api/staff/eval/badcases')
-        ]);
-        const data = await anaRes.json();
-        const bcData = await bcRes.json();
-        const a = data.analytics || {};
-        const s = a.sessions || {};
-        const lat = a.latency || {};
-        const msgs = a.messages || {};
-        const bks = a.bookings || {};
-        const eq = data.embed_quota || {};
-
-        const fmtSec = ms => `${((Number(ms) || 0) / 1000).toFixed(2)}s`;
-        const fmtToolDur = ms => {
-          const v = Number(ms) || 0;
-          return v >= 1000 ? `${(v / 1000).toFixed(2)}s` : `${Math.round(v)}ms`;
-        };
-
-        document.getElementById('analyticsKpiGrid').innerHTML = `
-          <div class="kpi-card">
-            <div class="kpi-label">AI 独立解决率</div>
-            <div class="kpi-value" style="color:#34d399;">${escapeHtml(s.ai_resolved_rate ?? 0)}%</div>
-            <div class="kpi-sub">独立解决 ${s.ai_resolved_sessions || 0} / 总会话 ${s.total || 0}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">当前转人工占比</div>
-            <div class="kpi-value" style="color:#fca5a5;">${escapeHtml(s.handoff_rate ?? 0)}%</div>
-            <div class="kpi-sub">人工接管 ${s.human_handoff || 0} ｜ 待审批 ${s.waiting_approval || 0}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">AI 响应延迟 P50 / P95</div>
-            <div class="kpi-value" style="font-size:20px;">${fmtSec(lat.p50_ms)} / ${fmtSec(lat.p95_ms)}</div>
-            <div class="kpi-sub">平均 ${fmtSec(lat.avg_ms)}（样本 ${lat.samples || 0}）</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">累计对话消息</div>
-            <div class="kpi-value">${escapeHtml(msgs.total || 0)}</div>
-            <div class="kpi-sub">买家 ${msgs.buyer || 0} · AI ${msgs.ai || 0} · 人工 ${msgs.human_staff || 0}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">上门预约工单</div>
-            <div class="kpi-value" style="color:#38bdf8;">${escapeHtml((bks.DRAFT || 0) + (bks.CONFIRMED || 0))}</div>
-            <div class="kpi-sub">待确认 ${bks.DRAFT || 0} ｜ 已排期 ${bks.CONFIRMED || 0} ｜ 已完成 ${bks.COMPLETED || 0}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">${eq.enabled && (eq.unlimited || eq.quota_guarded === false) ? '本地向量嵌入引擎' : '云端嵌入免费额度'}</div>
-            <div class="kpi-value" style="font-size:20px;color:${eq.circuit_open ? '#fbbf24' : '#34d399'};">${
-              !eq.enabled
-                ? 'BM25'
-                : (eq.unlimited || eq.quota_guarded === false)
-                  ? (eq.circuit_open ? '降级 BM25' : '无限额度')
-                  : `${eq.calls_used}/${eq.calls_limit}`
-            }</div>
-            <div class="kpi-sub">${
-              !eq.enabled
-                ? '纯 BM25 本地词法模式'
-                : (eq.unlimited || eq.quota_guarded === false)
-                  ? `${escapeHtml(eq.model || 'Local ONNX')}（零云端费用）`
-                  : `今日字符 ${eq.chars_used}/${eq.chars_limit}`
-            }</div>
-          </div>
-        `;
-
-        const series = a.daily_usage_series || [];
-        const maxTok = Math.max(1, ...series.map(x => Number(x.total_tokens) || 0));
-        document.getElementById('analyticsTokenChart').innerHTML = series.length
-          ? series.map(x => {
-              const pct = Math.min(100, Math.round(((Number(x.total_tokens) || 0) / maxTok) * 100));
-              return `
-                <div class="bar-row">
-                  <span class="bar-label">${escapeHtml(x.day)}</span>
-                  <div class="bar-track"><div class="bar-fill" style="width:${pct}%;"></div></div>
-                  <span class="bar-val">${Number(x.total_tokens || 0).toLocaleString()} tok</span>
-                </div>
-              `;
-            }).join('')
-          : '<div class="hint">暂无每日 Token 记录</div>';
-
-        const tools = a.tools_top || [];
-        const maxCalls = Math.max(1, ...tools.map(t => Number(t.calls) || 0));
-        document.getElementById('analyticsToolsChart').innerHTML = tools.length
-          ? tools.map(t => {
-              const pct = Math.min(100, Math.round(((Number(t.calls) || 0) / maxCalls) * 100));
-              return `
-                <div class="bar-row">
-                  <span class="bar-label" title="${escapeHtml(t.tool)}">${escapeHtml(t.tool)}</span>
-                  <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:linear-gradient(90deg,#7c3aed,#c084fc);"></div></div>
-                  <span class="bar-val">${t.calls}次 · ${fmtToolDur(t.avg_ms)}</span>
-                </div>
-              `;
-            }).join('')
-          : '<div class="hint">暂无工具调用统计</div>';
-
-        const nt = data.notify || {};
-        const fa = nt.feishu_app || {};
-        const feishuDesc = fa.enabled
-          ? (fa.bound
-              ? `✅ 已绑定「${escapeHtml(fa.bot_name || '飞书应用')}」(${escapeHtml(fa.receive_id_type)}: ${escapeHtml(fa.receive_id_masked)}) ｜ 长连接: ${fa.ws_connected ? '🟢 在线' : '🔴 断开'}`
-              : `🟡 已接入「${escapeHtml(fa.bot_name || '飞书应用')}」长连接 ${fa.ws_connected ? '🟢 在线' : '🔴 断开'}，<strong>待绑定</strong>（请在飞书私聊该机器人发一句「绑定」）`)
-          : '未配置 FEISHU_APP_ID';
-        document.getElementById('notifyStatusBox').innerHTML = `
-          <div>本机 macOS 强提醒：<strong>${nt.local_os_notify ? '✅ 已启用' : '关闭'}</strong></div>
-          <div style="margin-top:4px;">飞书自研应用（单聊直推 + 远程审批）：${feishuDesc}</div>
-          <div style="margin-top:4px;">群 Webhook 通道：<strong>${nt.webhook_configured ? `✅ 已接入 (${escapeHtml(nt.webhook_channel)} · ${escapeHtml(nt.webhook_host)})` : '未配置'}</strong></div>
-        `;
-
-        const ef = data.eval_flywheel || {};
-        const le = ef.latest_offline_eval;
-        document.getElementById('evalBaselineTag').textContent = le
-          ? `基准 ${le.passed_cases}/${le.total_cases} (${le.pass_rate_pct}%)`
-          : '尚未运行离线基准';
-
-        const bcs = bcData.badcases || [];
-        document.getElementById('badcaseList').innerHTML = bcs.length
-          ? bcs.map(c => `
-              <div class="mem-item">
-                <div style="min-width:0;flex:1;">
-                  <strong>${escapeHtml(c.id)}</strong>：${escapeHtml(c.input)}
-                  <div style="font-size:11px;color:#64748b;">${escapeHtml(c.note || '无备注')} · ${escapeHtml(c.created_at || '')}</div>
-                </div>
-                <button class="btn danger" style="padding:3px 7px;" data-case-id="${escapeHtml(c.id)}" onclick="deleteBadcaseEl(this)">删除</button>
-              </div>
-            `).join('')
-          : '<div class="hint">暂无从线上沉淀的 Badcase 用例。</div>';
-      } catch (err) {
-        showError('加载运营数据看板失败：' + err.message);
-      }
-    }
-
-    async function triggerNotifyTest() {
-      const btn = document.getElementById('notifyTestBtn');
-      if (btn) btn.disabled = true;
-      try {
-        const res = await apiFetch('/api/staff/notify/test', { method: 'POST' });
-        const data = await res.json();
-        const lines = [];
-        if (data.local_os_sent) lines.push('• 本机 macOS 提示音：✅ 已触发');
-        if (data.feishu_app_configured) {
-          lines.push(data.feishu_app_ok
-            ? '• 飞书自研应用私聊卡片：✅ 发送成功（请查看手机飞书）'
-            : `• 飞书自研应用私聊卡片：⚠️ ${data.feishu_app_error || '发送失败'}`);
-        }
-        if (data.webhook_configured) {
-          lines.push(data.webhook_ok
-            ? `• 群 Webhook (${data.webhook_channel})：✅ 发送成功`
-            : `• 群 Webhook：⚠️ ${data.webhook_error || data.webhook_status_code}`);
-        }
-        alert(lines.join('\n') || '测试完成');
-        await loadAnalytics(true);
-      } catch (err) {
-        showError('测试提醒发送失败：' + err.message);
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    }
-
-    async function deleteBadcaseEl(btn) {
-      const cid = btn && btn.dataset ? btn.dataset.caseId : '';
-      if (!cid || !confirm(`确定删除沉淀用例「${cid}」吗？`)) return;
-      try {
-        await apiFetch('/api/staff/eval/badcases/' + encodeURIComponent(cid), { method: 'DELETE' });
-        await loadAnalytics(true);
-      } catch (err) {
-        showError('删除评测用例失败：' + err.message);
-      }
-    }
-
-    async function loadEvents(force = false) {
-      const res = await apiFetch('/api/events');
-      const data = await res.json();
-      const box = document.getElementById('eventsBox');
-      const sig = JSON.stringify((data.events || []).map(e => [e.id, e.kind, e.created_at]));
-      if (!force && lastRenderSig['events'] === sig) return;
-      lastRenderSig['events'] = sig;
-
-      if (!data.events.length) {
-        box.textContent = '暂无日志';
-        return;
-      }
-      box.innerHTML = data.events.map(e => `
-        <div class="evt">
-          <div class="evt-head">[${escapeHtml(String(e.created_at || '').slice(11))}] ${escapeHtml(e.kind)} · ${escapeHtml(e.source)}</div>
-          <div>${escapeHtml(JSON.stringify(e.detail))}</div>
-        </div>
-      `).join('');
-    }
-
-    async function refreshAll(force = false) {
-      if (isRefreshing && !force) return;
-      isRefreshing = true;
-      try {
-        const jobs = [loadBuyerMessages(force), loadStaffOverview(force), loadEvents(force)];
-        if (currentTab === 'analytics') jobs.push(loadAnalytics(force));
-        await Promise.all(jobs);
-      } catch {}
-      finally {
-        isRefreshing = false;
-      }
-    }
-
-    function scheduleNextRefresh() {
-      if (pollTimer) clearTimeout(pollTimer);
-      pollTimer = setTimeout(async () => {
-        await refreshAll(false);
-        scheduleNextRefresh();
-      }, 2000);
-    }
-
-    // ---- Tab 5: 商品上下架 & AI 运营助手 ----
-    async function loadStaffProducts() {
-      const box = document.getElementById('staffProductsList');
-      if (!box) return;
-      box.innerHTML = '<div class="hint">正在拉取店铺全状态商品...</div>';
-      try {
-        const res = await apiFetch('/api/staff/products?status=all');
-        const data = await res.json();
-        const items = data.products || [];
-        if (!items.length) {
-          box.innerHTML = '<div class="hint">当前店铺暂无商品。</div>';
-          return;
-        }
-        box.innerHTML = items.map(p => {
-          const isOnline = Number(p.status) === 5;
-          const badgeClass = isOnline ? 'AI_ACTIVE' : 'HUMAN_HANDOFF';
-          const editText = p.edit_status_text ? ` · ${escapeHtml(p.edit_status_text)}` : '';
-          return `
-            <div style="border:1px solid #334155;border-radius:8px;padding:10px;margin-bottom:8px;background:#0f172a;">
-              <div class="row" style="justify-content:space-between;align-items:flex-start;gap:8px;">
-                <div>
-                  <div style="font-weight:600;color:#f1f5f9;">${escapeHtml(p.name || p.product_id)}</div>
-                  <div class="hint">ID: <code>${escapeHtml(p.product_id)}</code> ｜ 售价: ¥${escapeHtml(p.price_yuan ?? p.price ?? 0)} ｜ 总库存: ${escapeHtml(p.total_stock ?? 0)}</div>
-                </div>
-                <span class="tag ${badgeClass}">${escapeHtml(p.sale_status || '未知')}${editText}</span>
-              </div>
-              <div class="row" style="margin-top:8px;gap:6px;flex-wrap:wrap;">
-                ${isOnline
-                  ? `<button class="btn danger" onclick="toggleStaffProductShelf('${escapeHtml(p.product_id)}', 'delisting')">一键下架</button>`
-                  : `<button class="btn primary" onclick="toggleStaffProductShelf('${escapeHtml(p.product_id)}', 'listing')">一键上架</button>`}
-                <button class="btn secondary" onclick="quickSetProductStock('${escapeHtml(p.product_id)}', ${Number(p.total_stock ?? 0)})">改库存</button>
-                ${Number(p.edit_status) === 2
-                  ? `<button class="btn secondary" onclick="cancelProductAudit('${escapeHtml(p.product_id)}')">撤回审核</button>`
-                  : ''}
-                <button class="btn danger" onclick="deleteStaffProduct('${escapeHtml(p.product_id)}', '${escapeHtml(p.name || p.product_id)}')">删除</button>
-              </div>
-            </div>
-          `;
-        }).join('');
-      } catch (e) {
-        box.innerHTML = `<div class="hint" style="color:#f87171;">加载失败：${escapeHtml(e.message)}</div>`;
-      }
-    }
-
-    async function toggleStaffProductShelf(productId, action) {
-      const label = action === 'listing' ? '上架' : '下架';
-      try {
-        const res = await apiFetch(`/api/staff/products/${encodeURIComponent(productId)}/${action}`, { method: 'POST' });
-        const data = await res.json();
-        appendStaffOpsBubble('ai', `✅ ${data.message || ('已完成' + label)}`);
-        await loadStaffProducts();
-      } catch (e) {
-        showError(`${label}失败: ${e.message}`);
-      }
-    }
-
-    async function quickSetProductStock(productId, currentStock) {
-      const val = prompt(`请输入商品 ${productId} 的目标库存数量（当前总库存：${currentStock}）：`, String(currentStock));
-      if (val === null) return;
-      const num = parseInt(val.trim(), 10);
-      if (Number.isNaN(num) || num < 0) {
-        showError('请输入有效的非负整数库存');
-        return;
-      }
-      try {
-        const res = await apiFetch(`/api/staff/products/${encodeURIComponent(productId)}/stock`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode: 'set', num }),
-        });
-        const data = await res.json();
-        appendStaffOpsBubble('ai', `✅ ${data.message || ('库存已设置为 ' + num)}`);
-        await loadStaffProducts();
-      } catch (e) {
-        showError(`改库存失败: ${e.message}`);
-      }
-    }
-
-    async function cancelProductAudit(productId) {
-      try {
-        const res = await apiFetch(`/api/staff/products/${encodeURIComponent(productId)}/audit/cancel`, { method: 'POST' });
-        const data = await res.json();
-        appendStaffOpsBubble('ai', `✅ ${data.message || '已撤回审核'}`);
-        await loadStaffProducts();
-      } catch (e) {
-        showError(`撤回审核失败: ${e.message}`);
-      }
-    }
-
-    async function deleteStaffProduct(productId, name) {
-      if (!confirm(`确定要永久删除商品「${name}」（${productId}）吗？此操作不可恢复。`)) return;
-      try {
-        const res = await apiFetch(`/api/staff/products/${encodeURIComponent(productId)}`, { method: 'DELETE' });
-        const data = await res.json();
-        appendStaffOpsBubble('ai', `🗑️ ${data.message || '已删除商品'}`);
-        await loadStaffProducts();
-      } catch (e) {
-        showError(`删除商品失败: ${e.message}`);
-      }
-    }
-
-    async function loadAuthorizedCategories() {
-      const box = document.getElementById('staffCategoriesBox');
-      if (!box) return;
-      box.style.display = 'block';
-      box.innerHTML = '<div class="hint">正在查询本店已开通类目...</div>';
-      try {
-        const res = await apiFetch('/api/staff/products/categories');
-        const data = await res.json();
-        const cats = data.categories || [];
-        box.innerHTML = `<strong>本店已开通类目（共 ${cats.length} 个）：</strong><br>` +
-          cats.map(c => `<span style="display:inline-block;margin:3px 6px 3px 0;padding:2px 6px;border-radius:4px;background:#1e293b;">${escapeHtml(c.cat_id)} ${escapeHtml(c.name)}</span>`).join('');
-      } catch (e) {
-        box.innerHTML = `<span style="color:#f87171;">查询失败: ${escapeHtml(e.message)}</span>`;
-      }
-    }
-
-    async function loadStagedStaffImages() {
-      try {
-        const res = await apiFetch('/api/staff/products/staged-images?staff_id=web_admin');
-        const data = await res.json();
-        renderStagedStaffImages(data.images || []);
-      } catch {}
-    }
-
-    function renderStagedStaffImages(imgs) {
-      const cntEl = document.getElementById('stagedImgCount');
-      const listEl = document.getElementById('stagedImgList');
-      if (cntEl) cntEl.textContent = String((imgs || []).length);
-      if (!listEl) return;
-      if (!imgs || !imgs.length) {
-        listEl.innerHTML = '尚未上传暂存图（选择本地图片可批量传至微信图床，满 3 张即可发新品）';
-        return;
-      }
-      listEl.innerHTML = imgs.map((u, i) => `<div>#${i + 1} <code>${escapeHtml(u)}</code></div>`).join('');
-    }
-
-    async function uploadSelectedStaffImages() {
-      const input = document.getElementById('staffImgFileInput');
-      if (!input || !input.files || !input.files.length) return;
-      const files = Array.from(input.files);
-      for (const file of files) {
-        try {
-          const b64 = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result || ''));
-            reader.onerror = reject;
-            reader.readAsDataURL(file);
-          });
-          const res = await apiFetch('/api/staff/products/upload-image', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ filename: file.name, data_base64: b64, staff_id: 'web_admin' }),
-          });
-          const data = await res.json();
-          renderStagedStaffImages(data.staged_images || []);
-        } catch (e) {
-          showError(`上传 ${file.name} 失败: ${e.message}`);
-        }
-      }
-      input.value = '';
-    }
-
-    async function clearStagedStaffImages() {
-      try {
-        await apiFetch('/api/staff/products/staged-images?staff_id=web_admin', { method: 'DELETE' });
-        renderStagedStaffImages([]);
-      } catch (e) {
-        showError('清空失败: ' + e.message);
-      }
-    }
-
-    function appendStaffOpsBubble(role, text, tools = []) {
-      const box = document.getElementById('staffOpsChatBox');
-      if (!box) return;
-      const div = document.createElement('div');
-      div.style.cssText = role === 'staff'
-        ? 'align-self:flex-end;max-width:85%;background:#1d4ed8;color:#fff;padding:8px 12px;border-radius:10px;white-space:pre-wrap;font-size:13px;'
-        : 'align-self:flex-start;max-width:92%;background:#1e293b;color:#e2e8f0;padding:8px 12px;border-radius:10px;white-space:pre-wrap;font-size:13px;';
-      let html = escapeHtml(text);
-      if (tools && tools.length) {
-        html += `<div style="margin-top:6px;font-size:11px;color:#94a3b8;">工具轨迹: ${escapeHtml(tools.join(' → '))}</div>`;
-      }
-      div.innerHTML = html;
-      box.appendChild(div);
-      box.scrollTop = box.scrollHeight;
-    }
-
-    function quickStaffOps(prompt) {
-      const inp = document.getElementById('staffOpsInput');
-      if (inp) inp.value = prompt;
-      sendStaffOpsMessage();
-    }
-
-    async function sendStaffOpsMessage() {
-      const inp = document.getElementById('staffOpsInput');
-      const btn = document.getElementById('staffOpsSendBtn');
-      if (!inp) return;
-      const text = inp.value.trim();
-      if (!text) return;
-      inp.value = '';
-      appendStaffOpsBubble('staff', text);
-      if (btn) { btn.disabled = true; btn.textContent = '执行中...'; }
-      try {
-        const res = await apiFetch('/api/staff/assistant/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, staff_id: 'web_admin' }),
-        });
-        const data = await res.json();
-        const tools = (data.tool_calls || []).map(t => t.tool).filter(Boolean);
-        appendStaffOpsBubble('ai', data.reply || '操作已完成', tools);
-        renderStagedStaffImages(data.staged_images || []);
-        if (tools.some(t => ['staff_list_product', 'staff_delist_product', 'staff_create_product'].includes(t))) {
-          loadStaffProducts();
-        }
-      } catch (e) {
-        appendStaffOpsBubble('ai', '⚠️ 执行失败：' + e.message);
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = '发送指令'; }
-      }
-    }
-
-    async function resetStaffOps() {
-      try {
-        await apiFetch('/api/staff/assistant/reset', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ staff_id: 'web_admin', clear_images: true }),
-        });
-        const box = document.getElementById('staffOpsChatBox');
-        if (box) box.innerHTML = '<div class="hint">已重置运营会话与暂存图片，可以开始上架新商品。</div>';
-        renderStagedStaffImages([]);
-      } catch (e) {
-        showError('重置失败: ' + e.message);
-      }
-    }
-
-    async function loadBiBrief() {
-      const box = document.getElementById('biBrainOutput');
-      if (box) box.textContent = '正在生成今日经营简报...';
-      try {
-        const res = await apiFetch('/api/staff/bi/brief');
-        const data = await res.json();
-        if (box) box.textContent = data.brief_markdown || JSON.stringify(data, null, 2);
-      } catch (e) {
-        if (box) box.textContent = '生成失败: ' + e.message;
-      }
-    }
-
-    async function loadBiDiagnosis() {
-      const box = document.getElementById('biBrainOutput');
-      if (box) box.textContent = '正在执行店铺健康诊断...';
-      try {
-        const res = await apiFetch('/api/staff/bi/diagnosis');
-        const data = await res.json();
-        const lines = [data.summary || '诊断完成'];
-        for (const f of (data.findings || [])) {
-          lines.push(`[${f.severity}] ${f.title} (${f.product_id}): ${f.metric} -> ${f.proposal}`);
-        }
-        if (box) box.textContent = lines.join('\n');
-      } catch (e) {
-        if (box) box.textContent = '诊断失败: ' + e.message;
-      }
-    }
-
-    async function runBiPatrol() {
-      const box = document.getElementById('biBrainOutput');
-      if (box) box.textContent = '正在巡检超时未发货订单与低库存...';
-      try {
-        const res = await apiFetch('/api/staff/ops/patrol', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ notify: false }),
-        });
-        const data = await res.json();
-        if (box) box.textContent = JSON.stringify(data, null, 2);
-      } catch (e) {
-        if (box) box.textContent = '巡检失败: ' + e.message;
-      }
-    }
-
-    refreshAll(true).finally(scheduleNextRefresh);
-  </script>
+    <div class="dialog-body">
+      <p id="confirmDialogMsg" style="white-space: pre-wrap; line-height: 1.55;"></p>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" id="confirmCancelBtn" autofocus>取消</button>
+      <button type="button" class="btn btn-danger-solid" id="confirmOkBtn">确认</button>
+    </div>
+  </dialog>
+
+  <dialog id="formDialog" class="ui-dialog" aria-labelledby="formDialogTitle" closedby="any">
+    <div class="dialog-head">
+      <h2 id="formDialogTitle" class="dialog-title">填写信息</h2>
+      <button type="button" class="btn btn-xs btn-ghost" data-dialog-close>✕</button>
+    </div>
+    <form id="formDialogForm" class="dialog-body">
+      <p id="formDialogSubtitle" class="hint" hidden></p>
+      <div id="formDialogFields" class="stack"></div>
+    </form>
+    <div class="dialog-foot">
+      <button type="button" class="btn" id="formCancelBtn">取消</button>
+      <button type="submit" form="formDialogForm" class="btn btn-primary" id="formSubmitBtn">保存</button>
+    </div>
+  </dialog>
+
+  <dialog id="auditDiagnosisDialog" class="ui-dialog dialog-wide" aria-labelledby="auditDiagTitle" closedby="any">
+    <div class="dialog-head">
+      <h2 id="auditDiagTitle" class="dialog-title">商品审核失败诊断</h2>
+      <button type="button" class="btn btn-xs btn-ghost" data-dialog-close>✕</button>
+    </div>
+    <div id="auditDiagBody" class="dialog-body"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-dialog-close>关闭</button>
+    </div>
+  </dialog>
+
+  <dialog id="debugDialog" class="ui-dialog dialog-wide" aria-labelledby="debugDialogTitle" closedby="any">
+    <div class="dialog-head">
+      <h2 id="debugDialogTitle" class="dialog-title">排错定位快照</h2>
+      <div class="row">
+        <button type="button" class="btn btn-sm btn-primary" id="copyDebugDialogBtn">一键复制</button>
+        <button type="button" class="btn btn-sm" data-dialog-close>关闭</button>
+      </div>
+    </div>
+    <div class="dialog-body">
+      <textarea id="debugDialogText" class="textarea mono" readonly style="min-height: 360px;"></textarea>
+    </div>
+  </dialog>
+
+  <dialog id="mermaidDialog" class="ui-dialog dialog-wide" aria-labelledby="mermaidDialogTitle" closedby="any">
+    <div class="dialog-head">
+      <h2 id="mermaidDialogTitle" class="dialog-title">LangGraph StateGraph 拓扑结构</h2>
+      <div class="row">
+        <button type="button" class="btn btn-sm btn-primary" id="copyMermaidBtn">复制 Mermaid 源码</button>
+        <button type="button" class="btn btn-sm" data-dialog-close>关闭</button>
+      </div>
+    </div>
+    <div class="dialog-body">
+      <div class="hint">实时从后端编译后的 LangGraph StateGraph 导出，可粘贴至 Mermaid Live Editor 渲染。</div>
+      <textarea id="mermaidSourceText" class="textarea mono" readonly style="min-height: 320px;"></textarea>
+    </div>
+  </dialog>
+
+  <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
 </body>
 </html>

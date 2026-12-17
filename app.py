@@ -3,6 +3,7 @@ import base64
 import hmac
 import ipaddress
 import json
+import mimetypes
 import time
 import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
@@ -10,7 +11,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from src.agent import ALLOWED_MEMORY_SLOTS, CardPayload, LangGraphEcomAgent
@@ -187,6 +188,15 @@ wechat_crypto = (
 
 IP_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
 INDEX_HTML_PATH = BASE_DIR / "src" / "static" / "index.html"
+STATIC_DIR = BASE_DIR / "src" / "static"
+_STATIC_MIME_TYPES = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".html": "text/html; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+}
 MAX_WEBHOOK_BODY_BYTES = 1024 * 1024  # 1 MiB
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 
@@ -198,7 +208,10 @@ def _extract_admin_token(request: Request) -> str:
     hdr = (request.headers.get("x-admin-token") or "").strip()
     if hdr:
         return hdr
-    return (request.query_params.get("token") or "").strip()
+    q = (request.query_params.get("token") or "").strip()
+    if q:
+        return q
+    return (request.cookies.get("ecom_admin_token") or "").strip()
 
 
 def _is_private_lan_host(host: str) -> bool:
@@ -493,8 +506,34 @@ class BindFeishuRequest(BaseModel):
 
 
 @app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_admin_access)])
-async def home() -> str:
-    return INDEX_HTML_PATH.read_text(encoding="utf-8")
+async def home(request: Request) -> HTMLResponse:
+    html = INDEX_HTML_PATH.read_text(encoding="utf-8")
+    resp = HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
+    configured_token = settings.admin_access_token
+    query_token = (request.query_params.get("token") or "").strip()
+    if configured_token and query_token and hmac.compare_digest(query_token, configured_token):
+        resp.set_cookie(
+            "ecom_admin_token",
+            query_token,
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+    return resp
+
+
+@app.get("/static/{asset_path:path}", dependencies=[Depends(require_admin_access)])
+async def serve_static_asset(asset_path: str) -> FileResponse:
+    base = STATIC_DIR.resolve()
+    target = (base / asset_path).resolve()
+    if not target.is_relative_to(base) or not target.is_file():
+        raise HTTPException(status_code=404, detail="静态资源不存在")
+    media_type = (
+        _STATIC_MIME_TYPES.get(target.suffix.lower())
+        or mimetypes.guess_type(str(target))[0]
+        or "application/octet-stream"
+    )
+    return FileResponse(target, media_type=media_type, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/health", dependencies=[Depends(require_admin_access)])
@@ -503,7 +542,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "1.0.2",
+        "version": "1.1.0",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,
