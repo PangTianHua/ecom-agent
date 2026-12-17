@@ -42,17 +42,7 @@ export function renderMessages(container, messages, force = false) {
           : '';
 
       return `
-        <div class="msg-bubble ${roleCls}">
-          <div>${escapeHtml(m.content)}</div>
-          <div class="msg-meta">
-            <span>#${safeId} · ${roleName} · ${timeStr}</span>
-            ${durHtml}
-            ${toolsHtml}
-            <button type="button" class="msg-action-btn" data-msg-debug="${safeId}" title="导出排错快照">排错快照</button>
-            <button type="button" class="msg-action-btn" data-msg-eval="${safeId}" title="脱敏沉淀为 Eval 回归用例">沉淀评测</button>
-          </div>
-          ${traceHtml}
-        </div>
+        <div class="msg-bubble ${roleCls}"><div class="msg-content">${escapeHtml(m.content)}</div><div class="msg-meta"><span>#${safeId} · ${roleName} · ${timeStr}</span>${durHtml}${toolsHtml}<button type="button" class="msg-action-btn" data-msg-debug="${safeId}" title="导出排错快照">排错快照</button><button type="button" class="msg-action-btn" data-msg-eval="${safeId}" title="脱敏沉淀为 Eval 回归用例">沉淀评测</button></div>${traceHtml}</div>
       `;
     })
     .join('');
