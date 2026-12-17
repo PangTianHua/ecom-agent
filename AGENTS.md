@@ -1,6 +1,6 @@
 # ecom-agent-demo 项目开发与运维规范
 
-本仓库为「微信小店智能客服与商家运营 Agent」（FastAPI + LangGraph v1.x + MiniMax-M3 + 自托管 Qwen3 ONNX 嵌入模型 + 飞书自研应用机器人，当前 **`v1.0.2`**）。所有针对本仓库的修改、测试与发布必须遵守以下约定：
+本仓库为「微信小店智能客服与商家运营 Agent」（FastAPI + LangGraph v1.x + MiniMax-M3 + 自托管 Qwen3 ONNX 嵌入模型 + 飞书自研应用机器人，当前 **`v1.1.0`**）。所有针对本仓库的修改、测试与发布必须遵守以下约定：
 
 ## 1. 架构与部署拓扑（pb-server 生产环境）
 - **生产主机**：局域网合盖服务器 `pb-server`（LAN `ssh pb` / `http://pb.local:18765/`；远程 Tailscale `ssh pb-remote` / `http://pb-server:18765/`）。本机 Mac 仅用于开发、测试和远程发布，不要在本机长期驻留 `uvicorn :18765` 或 `cpolar`。
@@ -24,7 +24,7 @@
 - **网络调用代理避坑**：在开发机 Mac 访问 `pb.local` / `pb-server` 或在容器/脚本访问宿主机本地端口时，必须显式关闭环境代理（`httpx.Client(trust_env=False)` / `curl --noproxy '*'`），防止 Clash 系统代理劫持局域网流量返回 `502`。
 - **线上回归测试约束**：对 `pb-server` 做线上验证时，**禁止触发真实 `HUMAN_HANDOFF` / `WAITING_APPROVAL` 告警**骚扰真实飞书手机端，且必须清理所有合成测试数据。
 - **每次改动发布前必跑**：
-  1. 单元测试：`.venv/bin/python -m unittest discover -s tests -v`（8 个测试文件共 `54` 项单测全部通过）
+  1. 单元测试：`.venv/bin/python -m unittest discover -s tests -v`（11 个测试文件共 `66` 项单测全部通过）
   2. 离线评测：`.venv/bin/python eval/run_eval.py --mode offline`（`50/50` 全部通过）
   3. 同步 `dev` 与 `main` 分支后推送 `origin` 并更新 `pb-server` 容器。
 

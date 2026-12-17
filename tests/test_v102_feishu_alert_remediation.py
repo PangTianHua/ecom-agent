@@ -241,7 +241,7 @@ class TestV102FeishuAlertRemediation(unittest.TestCase):
                 with TestClient(app_mod.app) as client:
                     h = client.get("/health")
                     self.assertEqual(h.status_code, 200)
-                    self.assertEqual(h.json()["version"], "1.0.2")
+                    self.assertEqual(h.json()["version"], "1.1.0")
 
                     # 公网隧道 IP 403 隔离
                     self.assertEqual(

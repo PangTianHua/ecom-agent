@@ -1,0 +1,373 @@
+@layer views {
+  /* ---- View 1: Staff Workspace ---- */
+  .staff-grid {
+    display: grid;
+    grid-template-columns: 270px minmax(0, 1.4fr) 360px;
+    gap: 14px;
+    align-items: stretch;
+  }
+
+  .staff-chat-box {
+    height: calc(100dvh - 300px);
+    min-height: 400px;
+  }
+
+  .session-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    max-height: calc(100dvh - 240px);
+    min-height: 360px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .session-item {
+    min-width: 0;
+    padding: 10px 11px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transition: border-color 0.14s ease, background-color 0.14s ease;
+  }
+
+  .session-item:hover {
+    background: var(--bg-hover);
+  }
+
+  .session-item.active {
+    background: var(--brand-soft);
+    border-color: var(--brand);
+  }
+
+  .session-item.needs-human {
+    border-inline-start: 3px solid var(--danger);
+  }
+
+  .session-preview {
+    font-size: 12px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .inspector-panel {
+    max-height: calc(100dvh - 210px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .sub-card {
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12.5px;
+  }
+
+  .sub-card.pending {
+    border-color: var(--warn);
+    box-shadow: 0 0 0 1px color-mix(in oklab, var(--warn) 25%, transparent);
+  }
+
+  /* ---- View 2: Buyer Sandbox ---- */
+  .buyer-grid {
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    gap: 14px;
+  }
+
+  .buyer-chat-box {
+    height: calc(100dvh - 350px);
+    min-height: 360px;
+  }
+
+  .quick-scenarios {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .events-list {
+    height: calc(100dvh - 245px);
+    min-height: 440px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .event-card {
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+
+  .event-detail {
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+    word-break: break-all;
+  }
+
+  /* ---- View 3: Products & Audit ---- */
+  .products-grid {
+    display: grid;
+    grid-template-columns: 1.12fr 1fr;
+    gap: 14px;
+  }
+
+  .product-list {
+    max-height: calc(100dvh - 270px);
+    min-height: 420px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .product-card {
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .product-card.audit-failed {
+    border-color: color-mix(in oklab, var(--danger) 55%, transparent);
+    background: color-mix(in oklab, var(--danger-soft) 45%, var(--bg-subtle));
+  }
+
+  .staged-zone {
+    background: var(--bg-subtle);
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius-md);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+  }
+
+  .staged-zone.dragover {
+    border-color: var(--brand);
+    background: var(--brand-soft);
+  }
+
+  .staged-thumbs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .staged-thumb {
+    width: 58px;
+    height: 58px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    overflow: hidden;
+    background: var(--bg-surface);
+    display: grid;
+    place-items: center;
+    font-size: 10px;
+    color: var(--text-muted);
+    position: relative;
+  }
+
+  .staged-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .ops-chat-box {
+    height: 300px;
+  }
+
+  /* ---- View 4: Commerce (Orders, Marketing, Costs) ---- */
+  .commerce-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  /* ---- View 5: Knowledge Base ---- */
+  .kb-grid {
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    gap: 14px;
+  }
+
+  .kb-list {
+    max-height: calc(100dvh - 280px);
+    min-height: 420px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .kb-card {
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .kb-card.active {
+    border-color: var(--brand);
+    background: var(--brand-soft);
+  }
+
+  .pill-tag {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: var(--radius-full);
+    font-size: 11px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+  }
+
+  /* ---- View 6: Analytics & BI Brain ---- */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 12px;
+  }
+
+  .kpi-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 14px 16px;
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .kpi-label {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  .kpi-value {
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .kpi-sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .two-col-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+
+  .bar-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    margin-bottom: 8px;
+  }
+
+  .bar-label {
+    width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-secondary);
+  }
+
+  .bar-track {
+    flex: 1;
+    height: 9px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+
+  .bar-fill {
+    height: 100%;
+    border-radius: var(--radius-full);
+    background: linear-gradient(90deg, var(--brand), #34D399);
+  }
+
+  .bar-fill.purple {
+    background: linear-gradient(90deg, var(--purple), #A855F7);
+  }
+
+  .bar-val {
+    width: 96px;
+    text-align: end;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .patrol-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 12px;
+  }
+
+  @media (max-width: 1240px) {
+    .staff-grid {
+      grid-template-columns: 250px minmax(0, 1fr);
+    }
+    .staff-inspector-col {
+      grid-column: 1 / -1;
+    }
+  }
+
+  @media (max-width: 960px) {
+    .staff-grid,
+    .buyer-grid,
+    .products-grid,
+    .kb-grid,
+    .two-col-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .staff-chat-box,
+    .buyer-chat-box,
+    .events-list,
+    .session-list,
+    .product-list,
+    .kb-list {
+      height: auto;
+      max-height: 440px;
+      min-height: 260px;
+    }
+  }
+}
