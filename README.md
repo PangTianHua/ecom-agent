@@ -1,6 +1,6 @@
 # E-Commerce Customer Service & Merchant Ops AI Agent（微信小店智能客服与商家运营 Agent）
 
-面向真实中国电商生产场景的 **LangGraph v1.x 智能客服与商家运营 AI Agent 系统**（当前版本 **`v1.1.0`**），已实测打通 **微信小店官方自研 OpenAPI（AES-256-CBC 安全模式 + 商品全生命周期 + 审核失败诊断整改闭环 + 优惠券/抢购营销 + 订单履约 + 电商罗盘/资金 BI）+ LangGraph 显式状态图编排 + MiniMax-M3 多模态与 Tool Calling 容错 + 8 层角色隔离与双层沙箱 + 本地 `Qwen3-Embedding-0.6B` ONNX 混合检索 + 飞书自研应用双向值守（非阻塞异步处理与预警卡片一键闭环） + 6 视图模块化 Web 工作台（`v1.1.0` 浅/深色自适应） + `pb-server` 无头 Docker 混合部署**。
+面向真实中国电商生产场景的 **LangGraph v1.x 智能客服与商家运营 AI Agent 系统**（当前版本 **`v1.2.0`**），已实测打通 **微信小店官方自研 OpenAPI（AES-256-CBC 安全模式 + 商品全生命周期 + 审核失败诊断整改闭环 + 优惠券/抢购营销 + 订单履约 + 电商罗盘/资金 BI）+ LangGraph 显式状态图编排 + MiniMax-M3 多模态与 Tool Calling 容错 + 8 层角色隔离与双层沙箱 + 本地 `Qwen3-Embedding-0.6B` ONNX 混合检索 + 飞书 LLM-First 全能 AI 店长（原生富文本/Card 2.0 表格渲染 + RAG 长期记忆 + 95% 自动/手动压缩） + 6 视图模块化 Web 工作台（浅/深色自适应） + `pb-server` 无头 Docker 混合部署**。
 
 ---
 
@@ -8,17 +8,17 @@
 
 | 文档 | 内容定位 |
 | :--- | :--- |
-| [ARCHITECTURE.md](./ARCHITECTURE.md) | `v1.1.0` 系统分层架构、混合部署视图与统一状态图总览 |
+| [ARCHITECTURE.md](./ARCHITECTURE.md) | `v1.2.0` 系统分层架构、混合部署视图与统一状态图总览 |
 | [AGENTS.md](./AGENTS.md) | 生产运维拓扑、安全隐私红线、测试基线与文档同步规范 |
 | [docs/01-业务文档.md](./docs/01-业务文档.md) | 买家客服闭环、家政预约、商家全链路运营（发品/毛利/营销/履约/BI）与主动事件推送 SOP |
 | [docs/02-技术文档.md](./docs/02-技术文档.md) | LangGraph v1.x 零弃用实现、核心模块源码解析、`Qwen3 ONNX + Gemini + BM25` RAG、飞书长连接、5 库/表结构与 75 条 API 契约 |
 | [docs/03-设计文档.md](./docs/03-设计文档.md) | 6 视图工作台与飞书体验设计、8 层角色隔离与威胁模型、长期记忆防冲突与演进路径 |
 | [docs/04-部署与运维指南.md](./docs/04-部署与运维指南.md) | 本机开发启动、全量环境变量表、微信/飞书后台配置、宿主机 ONNX 嵌入服务、Docker 混合部署与看门狗运维 |
-| [docs/05-测试与Badcase复盘.md](./docs/05-测试与Badcase复盘.md) | 66 项单测与 50 题 Eval 基准、真机 6 大场景用例、历史 22 类 Badcase 与 `v0.5.0`–`v1.1.0` 回归复盘 |
+| [docs/05-测试与Badcase复盘.md](./docs/05-测试与Badcase复盘.md) | 71 项单测与 50 题 Eval 基准、真机 6 大场景用例、历史 22 类 Badcase 与 `v0.5.0`–`v1.2.0` 回归复盘 |
 
 ---
 
-## 核心特性（`v1.1.0`）
+## 核心特性（`v1.2.0`）
 
 - **LangGraph v1.x 统一状态图编排（零弃用 API）**
   - 采用 `StateGraph(EcomGraphState, context_schema=BuyerRuntimeContext)` + `Runtime[T]` 上下文注入与 `AsyncSqliteSaver` 持久化 Checkpointer（[graph.py](./src/agent/graph.py)），支持 `/api/graph/mermaid` 实时导出图拓扑。
@@ -28,7 +28,7 @@
   - **自研双层沙箱**（[sandbox.py](./src/agent/sandbox.py)）：`ToolSandbox`（参数清洗、超时隔离、配额与死循环拦截、写操作 60s 幂等锁、只读工具并发 `asyncio.gather`、输出 PII 脱敏）+ `SafeMathSandbox`（AST 白名单算术求值器）。
 - **本地 `Qwen3-Embedding-0.6B` ONNX + Gemini + BM25 三级混合 RAG**
   - [rag.py](./src/rag.py) 支持 `EMBEDDING_PROVIDER=auto` 自动路由：优先调用宿主机 `:18766` 的 `Qwen3-Embedding-0.6B` ONNX INT8（512 维，`3s` 超时 + 2 次失败 60s 熔断），其次可选 Google `gemini-embedding-2`（带 RPD/RPM/字符三层防烧卡熔断），异常时零延迟无感退化为纯 BM25，采用 `0.75×余弦 + 0.25×平滑BM25` 融合打分并持久化向量缓存（`data/rag_vectors.db`）。
-- **飞书自研应用机器人双向值守 + 6 视图模块化 Web 工作台（`v1.1.0`）**
+- **飞书 LLM-First 全能 AI 店长 Agent（`v1.2.0`）+ 6 视图模块化 Web 工作台（`v1.1.0`）**
   - 基于 `lark-oapi` WebSocket 长连接（[feishu_bot.py](./src/feishu_bot.py)），免公网回调、断线指数退避重连：支持手机端一键审批退款（`interrupt()` + `Command(resume=...)`）、引用卡片双向回复微信买家（多客户防串人拦截），以及管理员私聊发图上传微信 CDN 并用自然语言驱动 AI 发品与上下架。
   - Web 管理台（[index.html](./src/static/index.html) + `src/static/{css,js}/`，所有静态资源受 `require_admin_access` 与 `HttpOnly` Cookie 保护）采用左侧可折叠导航 + 浅/深色自适应主题 + 原生 `<dialog>` 弹窗，提供 **6 大视图**：人工接管与审批 / 模拟买家沙盒 / 商品与审核中心（含审核失败一键诊断与巡检静音） / 订单履约与营销（待发货/优惠券/秒杀/SKU成本） / 在线知识库 RAG / 运营看板与 BI 大脑（延迟统一按秒展示，含只读 BI SQL 探索器）。
 - **商家全链路运营闭环 + BI 经营大脑（`v0.8.0` → `v1.0.2`）**

@@ -12,13 +12,21 @@ from langchain_core.messages import AIMessage, BaseMessage
 from langchain_openai import ChatOpenAI
 
 
-def strip_thinking_tags(text: str) -> str:
-    """剥离推理模型（如 MiniMax-M3）可能输出的 <think>...</think> 内部思考过程，并清理微信不支持的 Markdown 星号"""
+def strip_thinking_only(text: str) -> str:
+    """仅剥离推理模型的 <think>...</think> 思考过程，保留 Markdown 粗体、标题与表格供飞书/Web 富文本渲染"""
     if not text:
         return ""
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
     if "<think>" in cleaned:
         cleaned = cleaned.split("<think>", 1)[0]
+    return cleaned.strip()
+
+
+def strip_thinking_tags(text: str) -> str:
+    """剥离推理模型（如 MiniMax-M3）可能输出的 <think>...</think> 内部思考过程，并清理微信不支持的 Markdown 星号"""
+    if not text:
+        return ""
+    cleaned = strip_thinking_only(text)
     cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", cleaned)
     cleaned = re.sub(r"^\s*#{1,6}\s+", "", cleaned, flags=re.MULTILINE)
     return cleaned.strip()

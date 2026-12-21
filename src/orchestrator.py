@@ -983,12 +983,71 @@ class SessionOrchestrator:
                 "reply": result.reply,
                 "tool_calls": result.tool_calls,
                 "graph_trace": result.graph_trace,
+                "auto_compacted": any(str(x).startswith("auto_compact(") for x in (result.graph_trace or [])),
                 "latency_ms": latency_ms,
                 "model": result.model,
                 "usage": usage,
                 "staged_images": self.get_staff_staged_images(sid),
                 "created_cleared_stage": created_ok,
             }
+
+    async def get_staff_context_stats(self, staff_id: str = "admin") -> dict[str, Any]:
+        sid = (staff_id or "admin").strip()
+        epoch = int(self.storage.get_setting(self._staff_epoch_key(sid), "1") or "1")
+        return await self.agent.get_staff_context_stats(thread_id=f"staff_ops:{sid}:e{epoch}")
+
+    async def compact_staff_context(self, staff_id: str = "admin", reason: str = "管理员主动触发压缩") -> dict[str, Any]:
+        sid = (staff_id or "admin").strip()
+        epoch = int(self.storage.get_setting(self._staff_epoch_key(sid), "1") or "1")
+        res = await self.agent.compact_staff_thread(
+            thread_id=f"staff_ops:{sid}:e{epoch}",
+            staff_id=sid,
+            keep_recent_turns=2,
+            reason=reason,
+        )
+        self.storage.add_event(
+            "staff_context_compacted",
+            f"staff_ops:{sid}",
+            {
+                "compacted": res.get("compacted"),
+                "before_tokens": res.get("before_tokens", res.get("estimated_tokens", 0)),
+                "after_tokens": res.get("after_tokens", 0),
+                "distilled_count": res.get("distilled_count", 0),
+            },
+        )
+        return res
+
+    async def handle_staff_image_message(
+        self,
+        image_bytes: bytes,
+        filename: str = "feishu.jpg",
+        staff_id: str = "admin",
+        channel: str = "feishu",
+    ) -> dict[str, Any]:
+        """飞书管理员发图智能分流：商品主图自动上传微信图床；审核/售后/数据截图直进 Boss LLM 视觉分析处理。"""
+        sid = (staff_id or "admin").strip()
+        triage = await self.agent.image_analyzer.classify_staff_image(image_bytes=image_bytes)
+        kind = str(triage.get("image_kind") or "product_photo")
+        if kind == "product_photo":
+            up = await self.upload_staff_product_image(image_bytes, filename=filename, staff_id=sid)
+            up["mode"] = "staged_product_photo"
+            up["image_kind"] = kind
+            return up
+
+        summary = str(triage.get("summary") or "收到管理员截图").strip()
+        extracted = str(triage.get("extracted_text") or "").strip()
+        prompt_text = (
+            f"【管理员发送了一张截图（分类：{kind}）】\n"
+            f"画面摘要：{summary}\n"
+            f"提取关键文字：{extracted or '无'}\n\n"
+            "请结合店铺实时状态直接分析并给出处理方案；如果识别出明确的审核失败商品ID、订单号或报错，"
+            "请主动调用对应诊断/查询工具核实并汇报。"
+        )
+        ops_res = await self.handle_staff_ops_message(prompt_text, staff_id=sid, channel=channel)
+        ops_res["mode"] = "vision_analyzed"
+        ops_res["image_kind"] = kind
+        ops_res["vision_summary"] = summary
+        return ops_res
 
     # ---- 微信小店主动运营事件中心（审核结果、异常下架、纠纷投诉、待处理售后）----
 

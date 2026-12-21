@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 import httpx
 
+from src.feishu_formatter import build_feishu_reply_payload, strip_markdown_to_plain
 from src.storage import STATE_AI_ACTIVE, STATE_HUMAN_HANDOFF, STATE_WAITING_APPROVAL, Storage
 
 logger = logging.getLogger("feishu_bot")
@@ -61,6 +62,8 @@ class FeishuAppBot:
         state_executor: Callable[..., Any] | None = None,
         staff_ops_executor: Callable[..., Any] | None = None,
         staff_image_executor: Callable[[bytes, str, str], Any] | None = None,
+        staff_image_triage_executor: Callable[[bytes, str, str], Any] | None = None,
+        staff_compact_executor: Callable[[str], Any] | None = None,
         staff_reset_executor: Callable[[str, bool], Any] | None = None,
     ) -> None:
         self.app_id = app_id.strip()
@@ -72,6 +75,8 @@ class FeishuAppBot:
         self._state_executor = state_executor
         self._staff_ops_executor = staff_ops_executor
         self._staff_image_executor = staff_image_executor
+        self._staff_image_triage_executor = staff_image_triage_executor
+        self._staff_compact_executor = staff_compact_executor
         self._staff_reset_executor = staff_reset_executor
 
         self._token: str = ""
@@ -308,6 +313,83 @@ class FeishuAppBot:
         except Exception as exc:
             return False, 0, str(exc)[:180]
 
+    async def send_formatted_reply(
+        self,
+        markdown_text: str,
+        *,
+        receive_id: str,
+        receive_id_type: str,
+        force_card_title: str = "",
+        template: str = "blue",
+    ) -> tuple[bool, int, str]:
+        """
+        自适应发送飞书原生格式回复（彻底解决飞书普通消息不渲染 Markdown 的问题）：
+        - 含表格 -> Card JSON 2.0 原生 table 组件
+        - 含加粗/标题/链接/列表 -> post 富文本
+        - 简单文本 -> text 纯文本
+        - 若 post/card 偶发被 API 拒绝，自动降级为清洗后的纯文本保底。
+        """
+        if not self.enabled:
+            return False, 0, "未配置 FEISHU_APP_ID / FEISHU_APP_SECRET"
+        msg_type, content_obj = build_feishu_reply_payload(
+            markdown_text,
+            force_card_title=force_card_title,
+            template=template,
+        )
+        try:
+            tok = await self.get_tenant_access_token()
+            client = self._get_async_client()
+            resp = await client.post(
+                f"{self.BASE_URL}/im/v1/messages",
+                params={"receive_id_type": receive_id_type},
+                headers={"Authorization": f"Bearer {tok}"},
+                json={
+                    "receive_id": receive_id,
+                    "msg_type": msg_type,
+                    "content": json.dumps(content_obj, ensure_ascii=False),
+                },
+            )
+            data = resp.json()
+            if resp.status_code == 200 and data.get("code") == 0:
+                return True, 200, ""
+            # 若富文本/Card 2.0 发送失败，降级发干净纯文本保底
+            if msg_type != "text":
+                plain = strip_markdown_to_plain(markdown_text)
+                resp2 = await client.post(
+                    f"{self.BASE_URL}/im/v1/messages",
+                    params={"receive_id_type": receive_id_type},
+                    headers={"Authorization": f"Bearer {tok}"},
+                    json={
+                        "receive_id": receive_id,
+                        "msg_type": "text",
+                        "content": json.dumps({"text": plain}, ensure_ascii=False),
+                    },
+                )
+                d2 = resp2.json()
+                if resp2.status_code == 200 and d2.get("code") == 0:
+                    return True, 200, ""
+                return False, resp2.status_code, str(d2.get("msg") or resp2.text[:160])
+            return False, resp.status_code, str(data.get("msg") or resp.text[:160])
+        except Exception as exc:
+            return False, 0, str(exc)[:180]
+
+    def _send_text_sync(self, *, receive_id: str, receive_id_type: str, text: str) -> None:
+        try:
+            tok = self._get_token_sync()
+            with httpx.Client(timeout=8.0) as client:
+                client.post(
+                    f"{self.BASE_URL}/im/v1/messages",
+                    params={"receive_id_type": receive_id_type},
+                    headers={"Authorization": f"Bearer {tok}"},
+                    json={
+                        "receive_id": receive_id,
+                        "msg_type": "text",
+                        "content": json.dumps({"text": text}, ensure_ascii=False),
+                    },
+                )
+        except Exception as exc:
+            logger.warning("Feishu sync text reply failed: %s", exc)
+
     def _send_card_sync(
         self,
         *,
@@ -535,17 +617,27 @@ class FeishuAppBot:
                 )
                 return
 
-            # 1.5 管理员直接发图片：自动下载并上传微信小店图床，暂存待上架新品
-            if msg_type == "image" and self._staff_image_executor and self._main_loop:
+            # 1.5 管理员直接发图片：若启用智能分流则自动识别商品图 vs 审核/售后截图；否则直接上传商品图床
+            if msg_type == "image" and (self._staff_image_triage_executor or self._staff_image_executor) and self._main_loop:
                 image_key = str(parsed.get("image_key") or "").strip()
                 img_bytes = self._download_feishu_image_sync(msg_id, image_key)
                 if not img_bytes:
-                    self._send_card_sync(
+                    self._send_text_sync(
                         receive_id=reply_target,
                         receive_id_type=reply_type,
-                        kind="handoff",
-                        title="商品图片上传失败",
-                        body="未能从飞书下载到原图（请确认图片小于 10MB 且应用已开启图片读取权限）。",
+                        text="未能从飞书下载到原图（请确认图片小于 10MB 且应用已开启图片读取权限）。",
+                    )
+                    return
+                if self._staff_image_triage_executor:
+                    asyncio.run_coroutine_threadsafe(
+                        self._run_staff_image_triage_async(
+                            open_id=open_id,
+                            img_bytes=img_bytes,
+                            filename=f"feishu_{image_key[:10]}.jpg",
+                            reply_target=reply_target,
+                            reply_type=reply_type,
+                        ),
+                        self._main_loop,
                     )
                     return
                 fut = asyncio.run_coroutine_threadsafe(
@@ -618,21 +710,61 @@ class FeishuAppBot:
                 )
                 try:
                     info = fut.result(timeout=10)
-                    self._send_card_sync(
+                    self._send_text_sync(
                         receive_id=reply_target,
                         receive_id_type=reply_type,
-                        kind="info",
-                        title="商品运营会话已重置",
-                        body=f"已开启新一轮商品运营上下文（epoch={info.get('epoch')}），清空暂存图 `{info.get('cleared_images', 0)}` 张。",
+                        text=f"已重置运营上下文（epoch={info.get('epoch')}），清空暂存图 {info.get('cleared_images', 0)} 张。",
                     )
                 except Exception as exc:
-                    self._send_card_sync(
+                    self._send_text_sync(
                         receive_id=reply_target,
                         receive_id_type=reply_type,
-                        kind="handoff",
-                        title="重置运营会话失败",
-                        body=f"原因：`{exc}`",
+                        text=f"重置运营会话失败：{exc}",
                     )
+                return
+
+            # 2.5 手动上下文压缩指令：「压缩」 / 「压缩上下文」 / 「/compact」
+            if text.lower() in ("压缩", "压缩上下文", "/compact", "compact") and self._staff_compact_executor and self._main_loop:
+                asyncio.run_coroutine_threadsafe(
+                    self._run_staff_compact_async(
+                        open_id=open_id,
+                        reply_target=reply_target,
+                        reply_type=reply_type,
+                    ),
+                    self._main_loop,
+                )
+                return
+
+            # 2.6 LLM-First 统一模式：
+            # 当启用 Boss LLM Agent 时，除「引用买家卡片直接打字」保持 0 延迟原样直发外，
+            # 其余所有自然语言消息（审批/代聊/查状态/预约/知识库/商品/订单/BI/记忆）全部直入 LLM 大脑！
+            if self._staff_ops_executor and self._main_loop and text:
+                if quoted_buyer_id:
+                    ai_prefix = re.match(r"^(?:@ai|帮我|查一下|分析|润色|看看|诊断|总结|恢复ai|开启ai)", text, flags=re.IGNORECASE)
+                    if not ai_prefix:
+                        self._execute_wechat_reply(
+                            buyer_id=quoted_buyer_id,
+                            text=text,
+                            reply_target=reply_target,
+                            reply_type=reply_type,
+                        )
+                        return
+                    buyer_sess = self.storage.get_session(quoted_buyer_id) or {}
+                    b_label = buyer_sess.get("remark") or mask_feishu_id(quoted_buyer_id)
+                    quoted_ops_alert = {
+                        "title": f"引用微信买家会话：{b_label} (buyer_id={quoted_buyer_id})",
+                        "body": f"状态：{buyer_sess.get('state')}｜原因：{buyer_sess.get('handoff_reason') or '无'}",
+                    }
+                asyncio.run_coroutine_threadsafe(
+                    self._run_staff_ops_async(
+                        open_id=open_id,
+                        text=text,
+                        reply_target=reply_target,
+                        reply_type=reply_type,
+                        quoted_ops_alert=quoted_ops_alert,
+                    ),
+                    self._main_loop,
+                )
                 return
 
             # 3. 远程审批指令：同意 #1 / 拒绝 #1 原因 / 转人工 #1
@@ -847,6 +979,82 @@ class FeishuAppBot:
         except Exception as exc:
             logger.warning("Feishu incoming message error: %s", exc)
 
+    async def _run_staff_compact_async(
+        self,
+        *,
+        open_id: str,
+        reply_target: str,
+        reply_type: str,
+    ) -> None:
+        if not self._staff_compact_executor:
+            return
+        try:
+            res = await asyncio.wait_for(self._staff_compact_executor(open_id), timeout=90.0)
+            if not res.get("compacted"):
+                msg = (
+                    f"{res.get('message') or '当前无需压缩。'}\n"
+                    f"当前消息：{res.get('messages_count', 0)} 条 · 估算占用 {res.get('usage_pct', 0)}%"
+                )
+            else:
+                msg = (
+                    f"已完成上下文压缩：\n"
+                    f"• 压缩消息：{res.get('older_count', 0)} 条（保留最近 {res.get('kept_count', 0)} 条）\n"
+                    f"• 占用变化：{res.get('before_pct', 0)}% → {res.get('after_pct', 0)}%（{res.get('before_tokens', 0)} → {res.get('after_tokens', 0)} tok）\n"
+                    f"• 新沉淀长期记忆：{res.get('distilled_count', 0)} 条"
+                )
+            await self.send_formatted_reply(msg, receive_id=reply_target, receive_id_type=reply_type)
+        except Exception as exc:
+            await self.send_formatted_reply(
+                f"上下文压缩失败：{exc}",
+                receive_id=reply_target,
+                receive_id_type=reply_type,
+            )
+
+    async def _run_staff_image_triage_async(
+        self,
+        *,
+        open_id: str,
+        img_bytes: bytes,
+        filename: str,
+        reply_target: str,
+        reply_type: str,
+    ) -> None:
+        if not self._staff_image_triage_executor:
+            return
+        try:
+            res = await asyncio.wait_for(
+                self._staff_image_triage_executor(img_bytes, filename, open_id),
+                timeout=120.0,
+            )
+            if res.get("mode") == "staged_product_photo":
+                if res.get("ok"):
+                    cnt = int(res.get("staged_count", 1))
+                    ready_tip = (
+                        "主图数量已达标（≥3 张），直接告诉我商品信息（名称/售价/库存）即可上架。"
+                        if cnt >= 3
+                        else f"还差 {3 - cnt} 张主图，继续发送商品图即可。"
+                    )
+                    await self.send_formatted_reply(
+                        f"已识别为商品主图并上传微信图床（当前 {cnt}/3+ 张，尺寸 {res.get('width')}x{res.get('height')}）。\n{ready_tip}",
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                    )
+                else:
+                    await self.send_formatted_reply(
+                        f"商品主图上传失败：{res.get('errmsg') or '未知错误'}",
+                        receive_id=reply_target,
+                        receive_id_type=reply_type,
+                    )
+            else:
+                reply_md = str(res.get("reply") or "已完成截图分析。")
+                await self.send_formatted_reply(reply_md, receive_id=reply_target, receive_id_type=reply_type)
+        except Exception as exc:
+            await self.send_formatted_reply(
+                f"图片处理失败：{exc}",
+                receive_id=reply_target,
+                receive_id_type=reply_type,
+            )
+
     async def _run_staff_ops_async(
         self,
         *,
@@ -856,17 +1064,15 @@ class FeishuAppBot:
         reply_type: str,
         quoted_ops_alert: dict[str, Any] | None = None,
     ) -> None:
-        """在主事件循环中异步执行商家运营指令，4 秒未完成自动发进度提示，绝不阻塞飞书 WS 线程。"""
+        """在主事件循环中异步执行全能 AI 店长指令，4 秒轻量提示，自适应富文本/原生表格渲染。"""
         if not self._staff_ops_executor:
             return
 
         async def _progress_hint() -> None:
             try:
                 await asyncio.sleep(4.0)
-                await self.send_alert_card(
-                    kind="info",
-                    title="⏳ 运营助手正在处理中…",
-                    body="已收到指令，正在盘点/执行操作，完成后自动推送结果卡片，请稍候。",
+                await self.send_formatted_reply(
+                    "⏳ 正在处理中，请稍候…",
                     receive_id=reply_target,
                     receive_id_type=reply_type,
                 )
@@ -902,17 +1108,11 @@ class FeishuAppBot:
 
             ops_res = await asyncio.wait_for(coro, timeout=180.0)
             hint_task.cancel()
-            reply_md = str((ops_res or {}).get("reply") or "操作已处理完成。")
-            tools_used = [
-                t.get("tool", "")
-                for t in ((ops_res or {}).get("tool_calls") or [])
-                if isinstance(t, dict) and t.get("tool")
-            ]
-            footer = f"\n\n---\n工具轨迹：`{' → '.join(tools_used)}`" if tools_used else ""
-            await self.send_alert_card(
-                kind="bind",
-                title="微信小店 · AI 商品运营助手",
-                body=reply_md + footer,
+            reply_md = str((ops_res or {}).get("reply") or "已处理完成。")
+            if (ops_res or {}).get("auto_compacted"):
+                reply_md += "\n\n（已自动压缩早期上下文并沉淀长期记忆）"
+            await self.send_formatted_reply(
+                reply_md,
                 receive_id=reply_target,
                 receive_id_type=reply_type,
             )
@@ -920,11 +1120,9 @@ class FeishuAppBot:
             hint_task.cancel()
             err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             if isinstance(exc, asyncio.TimeoutError):
-                err_msg = "操作执行超过 180 秒超时（微信接口响应较慢），建议拆分为单条商品指令重试。"
-            await self.send_alert_card(
-                kind="handoff",
-                title="AI 商品运营助手执行异常",
-                body=f"处理指令时出现异常：`{err_msg}`\n（如需查看客服待办可发 `状态`）",
+                err_msg = "操作执行超过 180 秒超时（微信接口响应较慢），建议拆分为单条指令重试。"
+            await self.send_formatted_reply(
+                f"处理指令时出现异常：{err_msg}",
                 receive_id=reply_target,
                 receive_id_type=reply_type,
             )

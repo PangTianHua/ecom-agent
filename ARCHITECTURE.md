@@ -1,6 +1,6 @@
 # 微信小店智能客服与商家运营 Agent · 架构总览
 
-> **当前版本 `v1.1.0`（LangGraph v1.x 模块化 + 6 视图 Web 工作台 + `pb-server` Docker 混合部署架构）**。本文为高层架构速览，完整细节请查阅 `docs/` 目录下的专题文档：
+> **当前版本 `v1.2.0`（LangGraph v1.x 模块化 + 飞书 LLM-First 全能 AI 店长 + 6 视图 Web 工作台 + `pb-server` Docker 混合部署架构）**。本文为高层架构速览，完整细节请查阅 `docs/` 目录下的专题文档：
 > - 业务闭环、运营 SOP 与微信平台规则：[docs/01-业务文档.md](./docs/01-业务文档.md)
 > - 技术栈、LangGraph 核心源码、RAG、飞书桥与 API 契约：[docs/02-技术文档.md](./docs/02-技术文档.md)
 > - 产品体验设计、8 层角色隔离与安全威胁模型：[docs/03-设计文档.md](./docs/03-设计文档.md)

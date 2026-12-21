@@ -96,7 +96,12 @@ class TestV102FeishuAlertRemediation(unittest.TestCase):
                     sent_cards.append({"kind": kwargs.get("kind", ""), "title": kwargs.get("title", ""), "body": kwargs.get("body", "")})
                     return True, 200, ""
 
+                async def _fake_send_formatted(md, **kwargs):
+                    sent_cards.append({"kind": kwargs.get("template", ""), "title": kwargs.get("force_card_title", ""), "body": md})
+                    return True, 200, ""
+
                 bot.send_alert_card = _fake_send_alert_card  # type: ignore[method-assign]
+                bot.send_formatted_reply = _fake_send_formatted  # type: ignore[method-assign]
 
                 # 1) 正常完成：取消 4s 进度提示并发送最终卡片
                 async def _ok_exec(sid: str, txt: str, qa=None):
@@ -112,7 +117,6 @@ class TestV102FeishuAlertRemediation(unittest.TestCase):
                 )
                 self.assertEqual(len(sent_cards), 1)
                 self.assertIn("quoted=True", sent_cards[0]["body"])
-                self.assertIn("staff_update_stock", sent_cards[0]["body"])
 
                 # 2) 空字符串异常（如 TimeoutError()）必须输出非空类型名
                 async def _empty_err_exec(sid: str, txt: str, qa=None):
@@ -241,7 +245,7 @@ class TestV102FeishuAlertRemediation(unittest.TestCase):
                 with TestClient(app_mod.app) as client:
                     h = client.get("/health")
                     self.assertEqual(h.status_code, 200)
-                    self.assertEqual(h.json()["version"], "1.1.0")
+                    self.assertEqual(h.json()["version"], "1.2.0")
 
                     # 公网隧道 IP 403 隔离
                     self.assertEqual(

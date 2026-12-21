@@ -65,6 +65,9 @@ class ToolRegistry:
     def list_enabled(self) -> list[ToolSpec]:
         return [s for s in self._specs.values() if s.enabled]
 
+    def list_names_for_role(self, role: str) -> list[str]:
+        return [s.name for s in self._specs.values() if s.enabled and role in s.allowed_roles]
+
     def export_openai_tools(self, names: list[str]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for n in names:

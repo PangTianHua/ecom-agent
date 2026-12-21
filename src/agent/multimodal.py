@@ -139,3 +139,75 @@ class ImageAnalyzer:
             user_hint=user_hint,
         )
         return summary
+
+    async def classify_staff_image(
+        self,
+        *,
+        image_bytes: bytes,
+        mime_type: str = "",
+    ) -> dict[str, Any]:
+        """
+        为飞书管理员发送的图片做智能分流：
+        - product_photo：商品白底图/实拍图/细节图 -> 自动上传微信商品图床暂存；
+        - audit_screenshot：微信后台审核失败/驳回/违规截图 -> 交给 Boss LLM 诊断整改；
+        - buyer_issue_screenshot：买家聊天/破损/投诉凭证截图 -> 交给 Boss LLM 分析处理；
+        - general_screenshot：其他数据报表/竞品/界面截图 -> 交给 Boss LLM 解读。
+        """
+        fallback = {"image_kind": "product_photo", "summary": "", "extracted_text": ""}
+        if not self.enabled or not image_bytes or len(image_bytes) > self.MAX_IMAGE_BYTES:
+            return fallback
+
+        import json
+        import re
+
+        real_mime = mime_type or detect_image_mime(image_bytes)
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        prompt = (
+            "你是微信小店商家管理员的视觉分流器。请严格输出 JSON 对象：\n"
+            '{"image_kind": "product_photo|audit_screenshot|buyer_issue_screenshot|general_screenshot", '
+            '"summary": "60字以内概括图片内容", '
+            '"extracted_text": "提取图中关键文字（如商品ID、驳回原因、订单号、金额、报错信息；若是纯商品实拍图则留空）"}\n'
+            "判断规则：商品实拍/白底/详情主图选 product_photo；后台审核驳回/违规提示截图选 audit_screenshot；"
+            "买家聊天/包裹破损/退款凭证选 buyer_issue_screenshot；其他网页/表格/报表截图选 general_screenshot。"
+        )
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "temperature": 0.0,
+            "max_tokens": 600,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{real_mime};base64,{b64}"}},
+                    ],
+                }
+            ],
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_s) as client:
+                resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+            choices = data.get("choices") or []
+            raw = str(((choices[0].get("message") or {}).get("content")) if choices else "").strip()
+            cleaned = strip_thinking_tags(raw)
+            m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+            if m:
+                parsed = json.loads(m.group(0))
+                if isinstance(parsed, dict):
+                    kind = str(parsed.get("image_kind") or "product_photo").strip()
+                    if kind not in ("product_photo", "audit_screenshot", "buyer_issue_screenshot", "general_screenshot"):
+                        kind = "general_screenshot"
+                    return {
+                        "image_kind": kind,
+                        "summary": str(parsed.get("summary") or "").strip()[:200],
+                        "extracted_text": str(parsed.get("extracted_text") or "").strip()[:600],
+                    }
+        except Exception:
+            pass
+        return fallback
