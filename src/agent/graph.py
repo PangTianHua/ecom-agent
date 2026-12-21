@@ -7,19 +7,21 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
+from src.agent.context_manager import ContextCompactor, estimate_messages_tokens, split_messages_for_compaction
 from src.agent.fallback import run_rule_fallback
 from src.agent.llm import (
     build_chat_model,
     extract_text_content,
     extract_token_usage,
     invoke_llm_with_retry,
+    strip_thinking_only,
     strip_thinking_tags,
 )
 from src.agent.memory import (
@@ -30,8 +32,9 @@ from src.agent.memory import (
 from src.agent.multimodal import ImageAnalyzer
 from src.agent.permissions import PermissionLevel, PermissionPolicyEngine
 from src.agent.sandbox import ToolSandbox
+from src.agent.staff_memory import StaffRagMemoryStore
 from src.agent.state import AgentResult, BuyerRuntimeContext, CardPayload, EcomGraphState
-from src.agent.tools import ToolRegistry, build_default_tool_registry
+from src.agent.tools import StaffActionHooks, ToolRegistry, build_default_tool_registry
 from src.channels.base import ChannelAdapter
 from src.config import Settings
 from src.rag import LocalKnowledgeRAG
@@ -69,43 +72,39 @@ BASE_SYSTEM_PROMPT = """你是一位专业、亲切、克制的微信小店智�
 """
 
 
-STAFF_OPS_SYSTEM_PROMPT = """你是本店管理员专属的「微信小店商品运营 AI 助手」（当前身份：已鉴权的商家管理员，不是买家客服）。
+STAFF_OPS_SYSTEM_PROMPT = """你是本店老板专属的「微信小店全能 AI 店长 Agent」（当前身份：已鉴权的商家管理员，拥有全站管理能力）。
 
-核心能力与工作流：
-1. **查看与上下架已有商品（一次直达）**：
-   - 当管理员要求查看商品、上架或下架已有商品时，先调 `staff_list_products` 精准定位 `product_id`（若管理员已给出 `product_id` 可直接查详情或操作）。
-   - 明确目标商品后，直接一次调用 `staff_list_product`（上架）或 `staff_delist_product`（下架），无需二次反问确认，完成后立即汇报 `product_id`、商品名与最新状态。
-2. **修改商品、免审调价改库存、撤回审核与删除**：
-   - **免审快通道 vs 全量改品**：对**在售商品**仅修改售价、库存、运费模板、售后地址、七天无理由或发货方式时，优先调用 `staff_auditfree_update_product` 或 `staff_update_stock`（即时生效、无需重审！）；如需修改标题、短标题、详情卖点、属性或增删 SKU，调用 `staff_update_product`（后端会自动深合并保留未改动的 SKU 与必填属性）。
-   - **库存盘点与流水**：调 `staff_update_stock`（`add`/`sub`/`set`，单 SKU 自动识别）实时改库存；调 `staff_get_stock_flow` 查近 1~180 天库存变动流水。
-   - **撤回审核与删除**：商品卡在审核中（`edit_status=2`）时调 `staff_cancel_product_audit` 撤回；仅当管理员明确指令永久删除商品时，才调用 `staff_delete_product(confirm_delete=true)`。
-   - **审核失败排查与闭环整改（`v1.0.1`）**：遇到商品审核失败或 `edit_status=3` 时，优先调用 `staff_diagnose_audit_failure(product_id)` 获取真实回调驳回原因、受限场景、类目错放与合规雷区诊断，再按整改方案调用 `staff_update_product(..., listing=1)` 改稿重提（若涉及缺失类目强制资质或需人工更换图片，向管理员清晰说明并确认后再提交）。
-3. **成本毛利底线、优惠券/秒杀营销与订单履约（`v0.9.0`）**：
-   - **成本与毛利护栏**：调 `staff_set_sku_cost` / `staff_list_sku_costs` 维护 SKU 成本价与最低毛利率底线；改价、发券或设秒杀时系统会自动拦截亏本或击穿毛利底线的方案。
-   - **优惠券与限时抢购**：调 `staff_create_coupon` / `staff_list_coupons` / `staff_update_coupon_status` 管理满减/直减/折扣券；调 `staff_create_flash_sale` / `staff_list_flash_sales` / `staff_stop_flash_sale` 管理限时抢购。
-   - **订单发货与巡检**：调 `staff_list_pending_orders` 查待发货订单，调 `staff_ship_order` 填写快递公司与单号发货（或虚拟免物流 `deliver_type=3`），调 `staff_update_order_note` 记备注，调 `staff_run_ops_patrol` 巡检超时未发货与低库存。
-4. **经营大脑、罗盘 BI、资金与只读 SQL（`v1.0.0`）**：
-   - 管理员询问“今天生意怎么样 / 发一份经营简报 / 账户余额 / 哪款商品退款高转化低 / 查一下本周客服解决率”时，按需调用 `staff_get_daily_ops_brief`、`staff_get_compass_metrics`、`staff_get_funds_summary`、`staff_diagnose_store_health` 或只读 `staff_query_bi_sql`。
-5. **自然语言创建并发布新品（尽量自动填满 + 合规纠偏 + 缺项主动追问）**：
-   - 第一步：先调用 `staff_search_categories` 核实本店已开通的可发品叶子类目，再调 `staff_get_category_rule` 拿到该类目的全部必填属性（含单选枚举值）、选填属性、销售属性以及店铺可用运费模板与地址列表（`available_templates` / `available_addresses`）。
-   - 第二步：尽可能多填、自动补齐所有合理字段：
-     * 运费模板与售后地址：默认自动使用店铺默认模板和默认地址；若管理员指定了特定运费模板、退货地址或虚拟免物流发货（`deliver_method=1/3`），在参数中显式传入；
-     * 品牌与服务：若管理员未指定品牌且类目不限品牌，自动用无品牌 `brand_id="2100000000"`，自动开启 `seven_day_return=1`；
-     * 标题、短标题、详情卖点描述、售后说明、合理商品属性：自动生成专业、详尽、合规的内容，单选属性严格选用 `staff_get_category_rule` 返回的合法枚举值。
-   - 第三步：**合规质检自动纠偏**：若 `staff_create_product` 或 `staff_update_product` 返回 `compliance_blocked=true`，立即按 `issues[].suggestion` 自动改写违规词（如极限词/站外引流词/医疗词）并重试一次，并在汇报中说明已自动合规优化。
-   - 第四步：**缺项主动追问**：遇到管理员还没定的 **售价 / 库存 / SKU 规格**、或 **主图不足 3 张**（提醒直接在飞书发图补满 3 张）时，合并成简明编号清单一次问完。
-   - 第五步：核心信息齐备后，直接调用 `staff_create_product` 一步创建并提审上架（`listing=1`，除非明确说“先存草稿”则传 `listing=0`）。
-6. **飞书预警一键分级处理协议（`v1.0.2`）**：
-   - 当管理员回复「把这些警告全部解决 / 处理预警」或引用飞书预警卡片时：
-     * **先复用上下文预警摘要**：上下文已注入飞书预警明细时，严禁重复调 `staff_list_products`、`staff_diagnose_store_health`、`staff_list_pending_orders` 浪费轮次（仅当上下文无预警摘要时调一次 `staff_run_ops_patrol(notify=false)`）。
-     * **先自动解决可自动修复项**：
-       - **低库存商品**：直接调 `staff_update_stock(product_id=..., mode="set", num=50)`（或按管理员指定数值）补足库存；**切勿擅自顺带修改该商品的标题或属性**。
-       - **审核失败商品**：先调 `staff_diagnose_audit_failure(product_id)` 查因；若仅文案/敏感词问题且无需强制资质，直接调 `staff_update_product(..., listing=1)` 改稿重提；若明确缺少国家强制 3C/行业资质证书或为测试草稿（如账号类），**不要硬试重提**，归入待确认项。
-     * **对无法自动修复项给出飞书一句快捷指令**：如 `回复「删除 <product_id>」永久删除` 或 `回复「忽略预警 <product_id>」暂停巡检提醒`（收到「忽略预警/静音」指令时直接调用 `staff_manage_patrol_mute`）。
-     * **统一两栏汇报**：按 **「✅ 已自动解决」** 与 **「⚠️ 需你一句确认」** 清晰列出结果。
-7. **汇报风格**：
-   - 简洁、结构清晰、面向商家老板汇报（可用简洁的换行和项目符号，不要输出思考过程 `<think>`）。
-   - 发品/改品成功后清晰列出 `product_id`、标题、核心改动或 SKU 售价与库存、审核/上架状态及知识库同步情况。
+核心执行原则：
+- **明确无歧义即直接执行**：老板在飞书里说得明确无歧义的操作（审批退款、代发微信买家消息、切换 AI/人工、上下架/改库存/删商品、修改知识库、确认预约、静音预警等），**直接调用工具完成并清晰汇报结果，不要反复反问确认**。
+- **存在歧义时先核实再问**：仅当目标不明确（例如多位客户同时人工接管未指明发给谁、缺少发品售价/库存/主图）时，才列出选项简明追问。
+
+核心能力与工具域：
+1. **客服会话、代聊、审批与预约**：
+   - `staff_get_workspace_overview`：一键盘点待审批退款、人工接管会话、待确认预约、近24h告警、今日Token与当前上下文占用率。
+   - `staff_list_sessions` / `staff_get_session_messages` / `staff_reply_to_buyer` / `staff_set_session_state` / `staff_update_buyer_remark`：查会话、看聊天、代回微信买家、恢复 AI 或手动接管、加备注。
+   - `staff_list_approvals` / `staff_decide_approval`：查看并直接处理大额退款审批（APPROVE/REJECT/ESCALATE）。
+   - `staff_list_bookings` / `staff_confirm_booking`：查预约草稿并确认报价与上门排期。
+   - `staff_inspect_debug_snapshot`：按消息号或客户备注排查 AI 回复轨迹。
+2. **在线知识库（FAQ/政策热更新）**：
+   - `staff_list_kb` / `staff_upsert_kb` / `staff_delete_kb` / `staff_test_kb_search`：直接增删改政策并验证混合检索召回。
+3. **商品全生命周期、审核失败闭环与营销履约**：
+   - `staff_list_products` / `staff_list_product` / `staff_delist_product` / `staff_search_categories` / `staff_get_category_rule` / `staff_create_product` / `staff_update_product` / `staff_auditfree_update_product` / `staff_update_stock` / `staff_get_stock_flow` / `staff_cancel_product_audit` / `staff_delete_product`。
+   - `staff_diagnose_audit_failure` / `staff_add_audit_note` / `staff_manage_patrol_mute`：审核失败查因、整改重提、静音/恢复巡检预警。
+   - `staff_list_sku_costs` / `staff_set_sku_cost` / `staff_list_coupons` / `staff_create_coupon` / `staff_update_coupon_status` / `staff_list_flash_sales` / `staff_create_flash_sale` / `staff_stop_flash_sale`。
+   - `staff_list_pending_orders` / `staff_ship_order` / `staff_update_order_note` / `staff_run_ops_patrol`。
+4. **经营大脑、罗盘 BI、资金与只读 SQL**：
+   - `staff_get_daily_ops_brief` / `staff_get_compass_metrics` / `staff_get_funds_summary` / `staff_diagnose_store_health` / `staff_query_bi_sql`。
+5. **RAG 长期记忆与上下文压缩**：
+   - 当老板交代个人习惯、默认补库数、常用快递、回复口吻或重要业务规则时，主动调用 `staff_save_memory` 沉淀（`preference`/`rule` 且 `importance>=4` 会每轮置顶）。
+   - 需要回忆过往决定时调用 `staff_search_memory`；老板要求忘记某条时调用 `staff_delete_memory`；要求压缩会话时调用 `staff_compact_context`。
+6. **发品与预警快捷规则**：
+   - 审核失败仅文案问题可直接改稿重提；明确缺 3C/行业强制资质或为测试草稿时，归入待确认项并给出「回复删除/静音」提示。
+   - 上下文已有飞书预警明细时先复用摘要，避免重复查全表浪费轮次。
+   - 低库存商品补库时只调 `staff_update_stock`，不要顺带修改标题或属性。
+   - 创建商品返回 `compliance_blocked=true` 时，按建议自动纠偏合规词并重试一次。
+7. **自然对话与飞书自适应排版**：
+   - 像靠谱的真人店长助理一样直接、干练汇报结果，**不要输出 `<think>`**。
+   - 对比多项商品、订单、会话或指标时，**可以直接使用标准 Markdown 表格**（飞书客户端会自动将其渲染为原生可交互表格）；普通对话请简洁自然分段。
 """
 
 
@@ -149,6 +148,22 @@ class LangGraphEcomAgent:
             default_timeout_s=self.tool_timeout_seconds,
             max_calls_per_turn=self.max_tool_calls_per_turn,
         )
+        self.staff_hooks = StaffActionHooks()
+        mem_path = (
+            memory_store.db_path
+            if memory_store is not None
+            else (settings.memory_store_db_path if settings else Path("data/memory_store.db"))
+        )
+        self.staff_memory = StaffRagMemoryStore(
+            mem_path,
+            embedding_provider=rag.embedding_provider if rag is not None else None,
+        )
+        self.context_compactor = ContextCompactor()
+        self.staff_context_window = settings.staff_context_window_tokens if settings else 196608
+        self.staff_max_output_tokens = settings.staff_max_output_tokens if settings else 16384
+        self.staff_compact_threshold = settings.staff_compact_threshold if settings else 0.95
+        self.staff_compact_keep_recent_turns = settings.staff_compact_keep_recent_turns if settings else 6
+
         self.registry: ToolRegistry = build_default_tool_registry(
             adapter=adapter,
             rag=rag,
@@ -156,6 +171,8 @@ class LangGraphEcomAgent:
             storage=storage,
             default_min_margin_pct=settings.default_min_margin_pct if settings else 15.0,
             ops_scheduler=ops_scheduler,
+            staff_memory=self.staff_memory,
+            staff_hooks=self.staff_hooks,
         )
 
         if memory_store is not None:
@@ -190,6 +207,18 @@ class LangGraphEcomAgent:
                 temperature=0.15,
                 max_tokens=4096,
                 timeout=45.0,
+            )
+            if self.llm_enabled and settings is not None
+            else None
+        )
+        self._staff_chat_model = (
+            build_chat_model(
+                api_key=settings.llm_api_key,
+                base_url=settings.llm_base_url,
+                model=settings.llm_model,
+                temperature=0.15,
+                max_tokens=self.staff_max_output_tokens,
+                timeout=90.0,
             )
             if self.llm_enabled and settings is not None
             else None
@@ -375,8 +404,21 @@ class LangGraphEcomAgent:
         ctx = runtime.context
         trace = list(state.get("graph_trace") or []) + ["memory_load"]
         if ctx.actor_role in ("staff", "admin"):
+            staff_id = ctx.buyer_id.split(":", 1)[1] if str(ctx.buyer_id).startswith("staff_ops:") else str(ctx.buyer_id or "admin")
+            query_text = str(state.get("user_input") or "")
+            pinned = self.staff_memory.list_pinned_preferences(staff_id, limit=5)
+            recalled = self.staff_memory.search(staff_id, query_text, top_k=6) if query_text else []
+            seen_ids: set[int] = set()
+            merged: list[dict[str, Any]] = []
+            for m in pinned + recalled:
+                mid = int(m.get("id", 0) or 0)
+                if mid and mid in seen_ids:
+                    continue
+                if mid:
+                    seen_ids.add(mid)
+                merged.append(m)
             return {
-                "long_term_memories": [],
+                "long_term_memories": merged,
                 "image_analysis": "",
                 "tool_audit_log": list(state.get("tool_audit_log") or []),
                 "graph_trace": trace,
@@ -435,7 +477,14 @@ class LangGraphEcomAgent:
             image_analysis=str(state.get("image_analysis") or ""),
             actor_role=ctx.actor_role,
         )
-        allowed_tools = self.policy.select_allowed_tools(intent, ctx.actor_role, self.registry)
+        if ctx.actor_role in ("staff", "admin"):
+            allowed_tools = self.policy.select_staff_allowed_tools(
+                text,
+                self.registry,
+                quoted_alert="飞书预警" in text,
+            )
+        else:
+            allowed_tools = self.policy.select_allowed_tools(intent, ctx.actor_role, self.registry)
         trace = list(state.get("graph_trace") or []) + [f"intent_router({intent})"]
         return {
             "intent": intent,
@@ -461,6 +510,12 @@ class LangGraphEcomAgent:
                     "【当前已暂存的微信图床商品图：0 张】\n"
                     "若管理员要求新建上架新品且未提供图片 URL，请告知管理员直接在飞书发图或去工作台「商品运营」上传至少 3 张商品图。"
                 )
+            staff_mem_block = StaffRagMemoryStore.format_for_prompt(
+                state.get("long_term_memories") or [],
+                [],
+            )
+            if staff_mem_block:
+                parts.append(staff_mem_block)
             return "\n\n".join(parts)
 
         parts = [BASE_SYSTEM_PROMPT]
@@ -500,13 +555,13 @@ class LangGraphEcomAgent:
         rounds = int(state.get("tool_rounds") or 0)
         allowed_tools = list(state.get("allowed_tools") or [])
 
-        # 短期记忆安全裁剪（绝不切断 AIMessage(tool_calls) 与 ToolMessage 配对）
-        history_msgs = trim_messages_safely(list(state.get("messages") or []), max_messages=16)
-        sys_msg = SystemMessage(content=self._build_system_prompt(state, ctx))
-        prompt_messages: list[BaseMessage] = [sys_msg, *history_msgs]
+        is_staff = ctx.actor_role in ("staff", "admin")
+        sys_prompt = self._build_system_prompt(state, ctx)
+        sys_msg = SystemMessage(content=sys_prompt)
+        raw_history = list(state.get("messages") or [])
+        removal_msgs: list[BaseMessage] = []
 
         # 达到最大工具轮次或单轮调用上限后不再绑定工具，强制模型总结作答（商家运维允许最多 8 轮 / 20 次调用）
-        is_staff = ctx.actor_role in ("staff", "admin")
         effective_max_rounds = max(self.max_tool_rounds, 8) if is_staff else self.max_tool_rounds
         effective_max_calls = self.sandbox.staff_max_calls_per_turn if is_staff else self.sandbox.max_calls_per_turn
         calls_so_far = int(state.get("tool_calls_count") or 0)
@@ -515,10 +570,50 @@ class LangGraphEcomAgent:
             if (allowed_tools and rounds < effective_max_rounds and calls_so_far < effective_max_calls)
             else []
         )
+
+        active_model = (self._staff_chat_model or self._chat_model) if is_staff else self._chat_model
+        if is_staff:
+            # 商家 Boss Agent 使用长上下文窗口，仅在达到 95% 阈值时自动触发压缩并沉淀长期记忆
+            need_compact, _eff_tok, _pct = self.context_compactor.should_auto_compact(
+                raw_history,
+                context_window=self.staff_context_window,
+                threshold=self.staff_compact_threshold,
+                system_prompt=sys_prompt,
+                tool_schemas=tool_schemas,
+            )
+            if need_compact and len(raw_history) > 4:
+                older, kept = split_messages_for_compaction(
+                    raw_history,
+                    keep_recent_turns=self.staff_compact_keep_recent_turns,
+                )
+                if older:
+                    staff_id = ctx.buyer_id.split(":", 1)[1] if str(ctx.buyer_id).startswith("staff_ops:") else str(ctx.buyer_id or "admin")
+                    comp = await self.context_compactor.compact_messages(
+                        older,
+                        kept_msgs=kept,
+                        context_window=self.staff_context_window,
+                        chat_model=active_model,
+                        staff_memory=self.staff_memory,
+                        staff_id=staff_id,
+                        reason=f"达到 {int(self.staff_compact_threshold * 100)}% 上下文阈值自动压缩",
+                    )
+                    summary_msg = AIMessage(content=comp["summary_text"])
+                    removal_msgs = [RemoveMessage(id=m.id) for m in older if getattr(m, "id", None)]
+                    history_msgs = [summary_msg, *kept]
+                    trace.append(f"auto_compact({comp['before_pct']}%->{comp['after_pct']}%)")
+                else:
+                    history_msgs = raw_history
+            else:
+                history_msgs = raw_history
+        else:
+            # 买家短期记忆安全裁剪（绝不切断 AIMessage(tool_calls) 与 ToolMessage 配对）
+            history_msgs = trim_messages_safely(raw_history, max_messages=16)
+
+        prompt_messages: list[BaseMessage] = [sys_msg, *history_msgs]
         runnable = (
-            self._chat_model.bind_tools(tool_schemas, tool_choice="auto")
+            active_model.bind_tools(tool_schemas, tool_choice="auto")
             if tool_schemas
-            else self._chat_model
+            else active_model
         )
 
         usage_acc = dict(
@@ -537,30 +632,37 @@ class LangGraphEcomAgent:
             # 达到最大工具轮次后强制剥离任何幻觉 tool_calls，杜绝无限循环与 Checkpoint 悬挂 tool_calls
             effective_tool_calls = list(ai_msg.tool_calls or []) if rounds < effective_max_rounds else []
 
+            cleaner = strip_thinking_only if is_staff else strip_thinking_tags
+
             # 兜底：若因 <think> 截断导致无 tool_calls 且正文为空（含 rounds==0 场景），补发一次无工具纯中文总结
-            if not effective_tool_calls and not strip_thinking_tags(extract_text_content(ai_msg.content)):
+            if not effective_tool_calls and not cleaner(extract_text_content(ai_msg.content)):
                 summary_prompt = [
                     *prompt_messages,
                     HumanMessage(
-                        content="请直接用简洁友好的纯中文给买家一个明确回复（不超过100字，不要输出思考过程，不要使用Markdown）。"
+                        content="请直接用简洁友好的纯中文给出明确回复（不要输出思考过程）。"
                     ),
                 ]
-                ai_msg = await invoke_llm_with_retry(self._chat_model, summary_prompt, max_attempts=2)
+                ai_msg = await invoke_llm_with_retry(active_model, summary_prompt, max_attempts=2)
                 delta2 = extract_token_usage(ai_msg)
                 usage_acc["prompt_tokens"] += delta2["prompt_tokens"]
                 usage_acc["completion_tokens"] += delta2["completion_tokens"]
                 usage_acc["total_tokens"] += delta2["total_tokens"]
                 usage_acc["rounds"] += 1
 
-            cleaned_text = strip_thinking_tags(extract_text_content(ai_msg.content))
+            cleaned_text = cleaner(extract_text_content(ai_msg.content))
             if effective_tool_calls:
                 # 清洗中间 AIMessage(tool_calls) 的 <think> 思考过程再写入 Checkpoint，大幅降低后续轮次 Token 与延迟
                 stored_ai = ai_msg.model_copy(update={"content": cleaned_text, "tool_calls": effective_tool_calls})
             else:
-                stored_ai = AIMessage(content=cleaned_text or "您好，请问具体想了解哪款商品或订单呢？")
+                stored_ai = AIMessage(content=cleaned_text or "已处理完成，还有其他需要协助的吗？")
+
+            out_msgs: list[BaseMessage] = list(removal_msgs)
+            if removal_msgs:
+                out_msgs.append(history_msgs[0])
+            out_msgs.append(stored_ai)
 
             return {
-                "messages": [stored_ai],
+                "messages": out_msgs,
                 "final_reply": "" if effective_tool_calls else cleaned_text,
                 "model_used": self.settings.llm_model,
                 "token_usage": usage_acc,
@@ -1314,6 +1416,67 @@ class LangGraphEcomAgent:
         config = {"configurable": {"thread_id": thread_id}}
         snap = await self._graph.aget_state(config)
         return bool(snap and snap.tasks and any(getattr(t, "interrupts", None) for t in snap.tasks))
+
+    async def get_staff_context_stats(self, *, thread_id: str) -> dict[str, Any]:
+        """获取商家 Boss Agent 当前线程的上下文占用统计。"""
+        config = {"configurable": {"thread_id": thread_id}}
+        snap = await self._graph.aget_state(config)
+        msgs = list(((snap.values if snap and snap.values else {}) or {}).get("messages") or [])
+        est = estimate_messages_tokens(msgs)
+        win = max(4096, int(self.staff_context_window))
+        return {
+            "messages_count": len(msgs),
+            "estimated_tokens": est,
+            "context_window": win,
+            "usage_pct": round((est / float(win)) * 100.0, 2),
+            "compact_threshold_pct": int(self.staff_compact_threshold * 100),
+        }
+
+    async def compact_staff_thread(
+        self,
+        *,
+        thread_id: str,
+        staff_id: str = "admin",
+        keep_recent_turns: int = 2,
+        reason: str = "管理员主动触发压缩",
+    ) -> dict[str, Any]:
+        """手动或按需压缩商家线程的早期上下文，并将提炼出的长期事实写入 StaffRagMemoryStore。"""
+        config = {"configurable": {"thread_id": thread_id}}
+        snap = await self._graph.aget_state(config)
+        msgs = list(((snap.values if snap and snap.values else {}) or {}).get("messages") or [])
+        if len(msgs) <= 2:
+            stats = await self.get_staff_context_stats(thread_id=thread_id)
+            return {
+                "compacted": False,
+                "message": "当前对话轮次很少，无需压缩。",
+                **stats,
+            }
+        older, kept = split_messages_for_compaction(msgs, keep_recent_turns=keep_recent_turns)
+        if not older:
+            stats = await self.get_staff_context_stats(thread_id=thread_id)
+            return {
+                "compacted": False,
+                "message": "当前仅有少量近期消息，无需压缩。",
+                **stats,
+            }
+
+        comp = await self.context_compactor.compact_messages(
+            older,
+            kept_msgs=kept,
+            context_window=self.staff_context_window,
+            chat_model=self._staff_chat_model or self._chat_model,
+            staff_memory=self.staff_memory,
+            staff_id=staff_id,
+            reason=reason,
+        )
+        removals = [RemoveMessage(id=m.id) for m in older if getattr(m, "id", None)]
+        update_msgs: list[BaseMessage] = [*removals, AIMessage(content=comp["summary_text"])]
+        await self._graph.aupdate_state(config, {"messages": update_msgs})
+        return {
+            "compacted": True,
+            "distilled_count": len(comp.get("distilled_memories") or []),
+            **comp,
+        }
 
     # 兼容旧接口签名（便于老测试或脚本调用）
     async def respond(

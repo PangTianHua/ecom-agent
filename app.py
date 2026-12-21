@@ -139,12 +139,49 @@ orchestrator = SessionOrchestrator(
     notifier=notifier,
     debounce_seconds=settings.debounce_seconds,
 )
-# 绑定飞书机器人远程审批、直接回复微信买家、恢复 AI 与商家商品运营 AI 执行器
+# 绑定飞书机器人与 Boss Agent 工作台全站执行器
+async def _staff_confirm_booking_hook(
+    booking_id: int,
+    *,
+    status: str = "CONFIRMED",
+    staff_quote: str = "",
+    preferred_time: str = "",
+    staff_note: str = "",
+    notify_buyer: bool = True,
+) -> dict[str, Any]:
+    return await orchestrator.staff_update_booking(
+        booking_id,
+        status=status,
+        staff_quote=staff_quote,
+        preferred_time=preferred_time,
+        staff_note=staff_note,
+        notify_buyer=notify_buyer,
+    )
+
+
+async def _staff_debug_snapshot_hook(*, buyer_id: str = "", msg_id: int = 0) -> dict[str, Any]:
+    if msg_id > 0:
+        return await debug_message_snapshot(int(msg_id))
+    if buyer_id:
+        return await debug_session_snapshot(buyer_id, limit=12)
+    return {"error": "请提供 buyer_id 或 msg_id"}
+
+
+agent.staff_hooks.reply_to_buyer = orchestrator.staff_reply
+agent.staff_hooks.set_session_state = orchestrator.staff_set_state
+agent.staff_hooks.decide_approval = orchestrator.staff_decide_approval
+agent.staff_hooks.confirm_booking = _staff_confirm_booking_hook
+agent.staff_hooks.compact_context = orchestrator.compact_staff_context
+agent.staff_hooks.get_context_stats = orchestrator.get_staff_context_stats
+agent.staff_hooks.get_debug_snapshot = _staff_debug_snapshot_hook
+
 feishu_bot._approval_executor = orchestrator.staff_decide_approval
 feishu_bot._reply_executor = orchestrator.staff_reply
 feishu_bot._state_executor = orchestrator.staff_set_state
 feishu_bot._staff_ops_executor = lambda sid, txt, qa=None: orchestrator.handle_staff_ops_message(txt, staff_id=sid, channel="feishu", quoted_alert=qa)
 feishu_bot._staff_image_executor = lambda img_b, fname, sid: orchestrator.upload_staff_product_image(img_b, filename=fname, staff_id=sid)
+feishu_bot._staff_image_triage_executor = lambda img_b, fname, sid: orchestrator.handle_staff_image_message(img_b, filename=fname, staff_id=sid, channel="feishu")
+feishu_bot._staff_compact_executor = lambda sid: orchestrator.compact_staff_context(staff_id=sid, reason="管理员飞书手动触发压缩")
 
 
 async def _feishu_staff_reset(sid: str, clear_imgs: bool) -> dict[str, Any]:
@@ -169,7 +206,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="微信小店智能客服 Agent (LangGraph v1.x)",
-    version="1.0.2",
+    version="1.2.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.enable_api_docs else None,
     redoc_url="/redoc" if settings.enable_api_docs else None,
@@ -542,7 +579,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,

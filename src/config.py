@@ -69,6 +69,11 @@ class Settings:
     gemini_embed_daily_limit: int
     gemini_embed_rpm_limit: int
     gemini_embed_daily_char_limit: int
+    # v1.2.0 商家 Boss Agent 长上下文窗口、大输出与 95% 自动/手动压缩参数
+    staff_context_window_tokens: int
+    staff_max_output_tokens: int
+    staff_compact_threshold: float
+    staff_compact_keep_recent_turns: int
     # v0.9.0+ 商家毛利底线与定时巡检/早报参数
     default_min_margin_pct: float
     enable_ops_scheduler: bool
@@ -156,6 +161,10 @@ def load_settings() -> Settings:
         gemini_embed_daily_limit=int(os.getenv("GEMINI_EMBED_DAILY_LIMIT", "800")),
         gemini_embed_rpm_limit=int(os.getenv("GEMINI_EMBED_RPM_LIMIT", "80")),
         gemini_embed_daily_char_limit=int(os.getenv("GEMINI_EMBED_DAILY_CHAR_LIMIT", "500000")),
+        staff_context_window_tokens=int(os.getenv("STAFF_CONTEXT_WINDOW_TOKENS", "196608")),
+        staff_max_output_tokens=int(os.getenv("STAFF_MAX_OUTPUT_TOKENS", "16384")),
+        staff_compact_threshold=float(os.getenv("STAFF_COMPACT_THRESHOLD", "0.95")),
+        staff_compact_keep_recent_turns=int(os.getenv("STAFF_COMPACT_KEEP_RECENT_TURNS", "6")),
         default_min_margin_pct=float(os.getenv("DEFAULT_MIN_MARGIN_PCT", "15.0")),
         enable_ops_scheduler=_env_bool("ENABLE_OPS_SCHEDULER", True),
         ops_patrol_interval_minutes=int(os.getenv("OPS_PATROL_INTERVAL_MINUTES", "60")),

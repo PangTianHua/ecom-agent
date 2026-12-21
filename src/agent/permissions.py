@@ -32,6 +32,8 @@ class ToolDomain(str, Enum):
     INVENTORY = "inventory"
     POLICY = "policy"
     HANDOFF = "handoff"
+    STAFF_CS = "staff_cs"
+    STAFF_KB = "staff_kb"
 
 
 @dataclass(frozen=True)
@@ -328,6 +330,148 @@ class PermissionPolicyEngine:
             "handoff": "【当前场景：转人工】礼貌安抚并说明已通知人工客服介入。",
         }
         return addons.get(intent, "")
+
+    def select_staff_allowed_tools(
+        self,
+        text: str,
+        registry: ToolRegistry,
+        *,
+        quoted_alert: bool = False,
+    ) -> list[str]:
+        """
+        商家 Boss Agent 动态域路由器（避免 45+ 工具全量注入造成 Token 浪费与误选）：
+        - 常驻基础工具：工作台总览、RAG 记忆读写删、手动上下文压缩；
+        - 按自然语言语义按需加载 1~3 个相关业务域；
+        - 泛化/复合指令自动加载核心跨领域工具集。
+        """
+        all_staff = set(registry.list_names_for_role("staff"))
+        base_core = {
+            "staff_get_workspace_overview",
+            "staff_save_memory",
+            "staff_search_memory",
+            "staff_delete_memory",
+            "staff_compact_context",
+        }
+        selected: set[str] = set(base_core) & all_staff
+        low = (text or "").lower()
+
+        domain_cs_kw = (
+            "买家", "客户", "会话", "聊天", "回复", "发给", "告诉", "转告", "接管", "恢复ai", "开启ai",
+            "备注", "退款", "售后", "审批", "同意", "批准", "拒绝", "驳回", "工单", "预约", "报价", "排期",
+            "排错", "快照", "为啥", "为什么",
+        )
+        domain_kb_kw = ("知识库", "faq", "规则", "政策", "条款", "召回", "话术", "kb", "文档")
+        domain_prod_kw = (
+            "商品", "上架", "下架", "发品", "新品", "改品", "库存", "补库", "补货", "主图", "类目",
+            "审核", "驳回", "诊断", "整改", "删除", "删掉", "静音", "忽略预警", "ccc", "3c", "草稿", "售价", "改价",
+        )
+        domain_mkt_kw = ("订单", "发货", "快递", "运单", "物流", "优惠券", "券", "满减", "秒杀", "抢购", "成本", "毛利")
+        domain_bi_kw = ("简报", "早报", "日报", "罗盘", "流量", "成交", "资金", "余额", "提现", "巡检", "sql", "统计", "健康", "转化", "报表", "生意")
+
+        matched_domains = 0
+
+        if any(k in low for k in domain_cs_kw):
+            matched_domains += 1
+            selected.update(
+                {
+                    "staff_list_sessions",
+                    "staff_get_session_messages",
+                    "staff_reply_to_buyer",
+                    "staff_set_session_state",
+                    "staff_update_buyer_remark",
+                    "staff_list_approvals",
+                    "staff_decide_approval",
+                    "staff_list_bookings",
+                    "staff_confirm_booking",
+                    "staff_inspect_debug_snapshot",
+                }
+            )
+
+        if any(k in low for k in domain_kb_kw):
+            matched_domains += 1
+            selected.update(
+                {
+                    "staff_list_kb",
+                    "staff_upsert_kb",
+                    "staff_delete_kb",
+                    "staff_test_kb_search",
+                }
+            )
+
+        if quoted_alert or any(k in low for k in domain_prod_kw):
+            matched_domains += 1
+            selected.update(
+                {
+                    "staff_list_products",
+                    "staff_search_categories",
+                    "staff_get_category_rule",
+                    "staff_list_product",
+                    "staff_delist_product",
+                    "staff_create_product",
+                    "staff_update_product",
+                    "staff_auditfree_update_product",
+                    "staff_update_stock",
+                    "staff_get_stock_flow",
+                    "staff_cancel_product_audit",
+                    "staff_delete_product",
+                    "staff_diagnose_audit_failure",
+                    "staff_add_audit_note",
+                    "staff_manage_patrol_mute",
+                    "check_low_stock_alerts",
+                }
+            )
+
+        if quoted_alert or any(k in low for k in domain_mkt_kw):
+            matched_domains += 1
+            selected.update(
+                {
+                    "staff_list_pending_orders",
+                    "staff_ship_order",
+                    "staff_update_order_note",
+                    "staff_list_coupons",
+                    "staff_create_coupon",
+                    "staff_update_coupon_status",
+                    "staff_list_flash_sales",
+                    "staff_create_flash_sale",
+                    "staff_stop_flash_sale",
+                    "staff_list_sku_costs",
+                    "staff_set_sku_cost",
+                }
+            )
+
+        if quoted_alert or any(k in low for k in domain_bi_kw):
+            matched_domains += 1
+            selected.update(
+                {
+                    "staff_run_ops_patrol",
+                    "staff_get_daily_ops_brief",
+                    "staff_get_compass_metrics",
+                    "staff_get_funds_summary",
+                    "staff_diagnose_store_health",
+                    "staff_query_bi_sql",
+                    "staff_manage_patrol_mute",
+                }
+            )
+
+        # 泛化指令（如「全部解决」「现在有哪些待办」「帮我处理一下」）：挂载跨领域高频核心动作集
+        if matched_domains == 0 or any(k in low for k in ("全部解决", "全店", "所有待办", "总览", "处理一下", "有什么事")):
+            selected.update(
+                {
+                    "staff_list_sessions",
+                    "staff_list_approvals",
+                    "staff_decide_approval",
+                    "staff_list_bookings",
+                    "staff_list_products",
+                    "staff_update_stock",
+                    "staff_diagnose_audit_failure",
+                    "staff_manage_patrol_mute",
+                    "staff_run_ops_patrol",
+                    "staff_get_daily_ops_brief",
+                    "staff_list_pending_orders",
+                }
+            )
+
+        return sorted(selected & all_staff)
 
     def select_allowed_tools(
         self,

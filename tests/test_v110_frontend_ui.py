@@ -54,7 +54,7 @@ class TestV110FrontendUI(unittest.TestCase):
             # 5. Health version
             r_health = client.get("/health")
             self.assertEqual(r_health.status_code, 200)
-            self.assertEqual(r_health.json()["version"], "1.1.0")
+            self.assertEqual(r_health.json()["version"], "1.2.0")
 
     def test_remote_token_sets_httponly_cookie_for_static_assets(self) -> None:
         patched_settings = dataclasses.replace(app_mod.settings, admin_access_token="secret_token_v110")
