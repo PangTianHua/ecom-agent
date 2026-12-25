@@ -781,7 +781,7 @@ async def home(request: Request) -> HTMLResponse:
 
 
 @app.get("/static/{asset_path:path}", dependencies=[Depends(require_admin_access)])
-async def serve_static_asset(asset_path: str) -> FileResponse:
+async def serve_static_asset(asset_path: str, request: Request) -> FileResponse:
     base = STATIC_DIR.resolve()
     target = (base / asset_path).resolve()
     if not target.is_relative_to(base) or not target.is_file():
@@ -791,7 +791,8 @@ async def serve_static_asset(asset_path: str) -> FileResponse:
         or mimetypes.guess_type(str(target))[0]
         or "application/octet-stream"
     )
-    return FileResponse(target, media_type=media_type, headers={"Cache-Control": "no-cache"})
+    cache_control = "private, max-age=3600" if (request.query_params.get("v") or "").strip() else "no-cache"
+    return FileResponse(target, media_type=media_type, headers={"Cache-Control": cache_control})
 
 
 @app.get("/health", dependencies=[Depends(require_admin_access)])
