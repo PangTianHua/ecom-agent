@@ -206,7 +206,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="微信小店智能客服 Agent (LangGraph v1.x)",
-    version="1.2.0",
+    version="1.2.1",
     lifespan=lifespan,
     docs_url="/docs" if settings.enable_api_docs else None,
     redoc_url="/redoc" if settings.enable_api_docs else None,
@@ -579,7 +579,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "ecom-agent-demo",
-        "version": "1.2.0",
+        "version": "1.2.1",
         "engine": "langgraph",
         "channel_mode": adapter.mode_name,
         "llm_provider": settings.llm_provider,
@@ -1774,6 +1774,37 @@ async def staff_unmute_alert_api(product_id: str) -> dict[str, Any]:
     res = OpsScheduler.unmute_patrol_product(storage, product_id)
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "恢复预警失败"))
+    return {"status": "ok", **res}
+
+
+class StaffAlertPolicyUpdateRequest(BaseModel):
+    reset: bool = False
+    patrol_notify_enabled: bool | None = None
+    patrol_cooldown_hours: float | None = Field(default=None, ge=1.0, le=168.0)
+    urgent_only: bool | None = None
+    daily_brief_enabled: bool | None = None
+    quiet_hours_start: str | None = None
+    quiet_hours_end: str | None = None
+
+
+@app.get("/api/staff/ops/alert-policy", dependencies=[Depends(require_admin_access)])
+async def staff_get_alert_policy_api() -> dict[str, Any]:
+    return {"status": "ok", "policy": OpsScheduler.get_alert_policy(storage)}
+
+
+@app.post("/api/staff/ops/alert-policy", dependencies=[Depends(require_admin_access)])
+async def staff_update_alert_policy_api(req: StaffAlertPolicyUpdateRequest) -> dict[str, Any]:
+    if req.reset:
+        res = OpsScheduler.reset_alert_policy(storage)
+    else:
+        patch = {
+            k: v
+            for k, v in req.model_dump(exclude={"reset"}).items()
+            if v is not None
+        }
+        res = OpsScheduler.update_alert_policy(storage, patch)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("errmsg") or "更新告警策略失败"))
     return {"status": "ok", **res}
 
 
