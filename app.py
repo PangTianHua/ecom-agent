@@ -10,8 +10,8 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from src.agent import ALLOWED_MEMORY_SLOTS, CardPayload, LangGraphEcomAgent
@@ -261,14 +261,182 @@ def _is_private_lan_host(host: str) -> bool:
         return False
 
 
+_AUTH_MAX_FAILS = 5
+_AUTH_WINDOW_SECONDS = 600
+_AUTH_LOCK_SECONDS = 900
+_AUTH_FAIL_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+_AUTH_LOCKED_UNTIL: dict[str, float] = {}
+
+_ADMIN_LOGIN_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>登录 · 微信小店 AI 工作台</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      background: #f5f7fa;
+      color: #1f2937;
+    }
+    .card {
+      width: 100%;
+      max-width: 360px;
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 16px;
+      padding: 28px 24px;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.06);
+    }
+    h1 { margin: 0 0 8px; font-size: 20px; font-weight: 700; text-align: center; }
+    p { margin: 0 0 22px; font-size: 13px; color: #6b7280; text-align: center; }
+    input {
+      width: 100%;
+      height: 46px;
+      padding: 0 14px;
+      border: 1px solid #d1d5db;
+      border-radius: 10px;
+      font-size: 16px;
+      outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    input:focus {
+      border-color: #2563eb;
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
+    }
+    button {
+      margin-top: 14px;
+      width: 100%;
+      height: 46px;
+      border: 0;
+      border-radius: 10px;
+      background: #2563eb;
+      color: #ffffff;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.65; cursor: wait; }
+    .err {
+      margin-top: 12px;
+      min-height: 18px;
+      font-size: 13px;
+      color: #dc2626;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <form class="card" id="loginForm">
+    <h1>微信小店 AI 工作台</h1>
+    <p>请输入管理员口令登录（记住 30 天）</p>
+    <input id="pwd" type="password" inputmode="numeric" autocomplete="current-password" placeholder="请输入口令" autofocus required />
+    <button id="btn" type="submit">登录</button>
+    <div class="err" id="err"></div>
+  </form>
+  <script>
+    const form = document.getElementById("loginForm");
+    const pwd = document.getElementById("pwd");
+    const btn = document.getElementById("btn");
+    const err = document.getElementById("err");
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      err.textContent = "";
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: pwd.value }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          window.location.replace("/");
+          return;
+        }
+        err.textContent = data.detail || "登录失败，请重试";
+        pwd.select();
+      } catch (_) {
+        err.textContent = "网络异常，请稍后重试";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+def _get_client_ip(request: Request) -> str:
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        return cf_ip
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    return (request.client.host if request.client else "") or "unknown"
+
+
+def _check_auth_lock(ip: str) -> None:
+    now = time.time()
+    until = _AUTH_LOCKED_UNTIL.get(ip, 0.0)
+    if now < until:
+        raise HTTPException(
+            status_code=429,
+            detail="口令错误次数过多，请 15 分钟后再试",
+        )
+    if until and now >= until:
+        _AUTH_LOCKED_UNTIL.pop(ip, None)
+
+
+def _record_auth_failure(ip: str) -> int:
+    now = time.time()
+    bucket = _AUTH_FAIL_BUCKETS[ip]
+    while bucket and now - bucket[0] > _AUTH_WINDOW_SECONDS:
+        bucket.popleft()
+    bucket.append(now)
+    if len(bucket) >= _AUTH_MAX_FAILS:
+        _AUTH_LOCKED_UNTIL[ip] = now + _AUTH_LOCK_SECONDS
+        bucket.clear()
+        return 0
+    return max(0, _AUTH_MAX_FAILS - len(bucket))
+
+
+def _clear_auth_failures(ip: str) -> None:
+    _AUTH_FAIL_BUCKETS.pop(ip, None)
+    _AUTH_LOCKED_UNTIL.pop(ip, None)
+
+
+def _set_admin_cookie(resp: Response, request: Request, token: str) -> None:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    is_https = (request.url.scheme == "https") or (proto == "https")
+    resp.set_cookie(
+        "ecom_admin_token",
+        token,
+        max_age=30 * 86400,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+
+
 def require_admin_access(request: Request) -> None:
     """
     保护管理台、买家模拟器、审批与排错接口：
     - 本机直连（127.0.0.1 / ::1 且无反向代理/隧道转发头）免鉴权，保持本地开发零摩擦；
     - 当显式开启 ALLOW_LAN_ADMIN=true 且无反向代理/隧道转发头时，允许同局域网私有 IP 直连访问管理台；
-    - 经由公网隧道（如 cpolar/ngrok/nginx）或非授权来源访问时：
+    - 经由公网隧道（如 Cloudflare Tunnel/cpolar/ngrok/nginx）或非授权来源访问时：
       - 若未配置 ADMIN_ACCESS_TOKEN -> 一律 403 拒绝（仅保留 /webhook/wechat 对外开放）；
-      - 若已配置 ADMIN_ACCESS_TOKEN -> 必须通过 Bearer / X-Admin-Token / ?token= 恒定时间验签。
+      - 若已配置 ADMIN_ACCESS_TOKEN -> 必须通过 Bearer / X-Admin-Token / ?token= / Cookie 恒定时间验签，并启用防爆破锁定。
     """
     client_host = (request.client.host if request.client else "") or ""
     has_proxy_headers = any(
@@ -287,12 +455,22 @@ def require_admin_access(request: Request) -> None:
             status_code=403,
             detail="管理台与内部 API 仅限本机访问；如需公网远程访问请在 .env 中配置 ADMIN_ACCESS_TOKEN",
         )
+    ip = _get_client_ip(request)
+    _check_auth_lock(ip)
     provided = _extract_admin_token(request)
     if not provided or not hmac.compare_digest(provided, configured_token):
+        if provided:
+            rem = _record_auth_failure(ip)
+            if rem <= 0:
+                raise HTTPException(
+                    status_code=429,
+                    detail="口令错误次数过多，已锁定 15 分钟",
+                )
         raise HTTPException(
             status_code=401,
             detail="未授权访问：缺少或无效的 ADMIN_ACCESS_TOKEN",
         )
+    _clear_auth_failures(ip)
 
 
 def _check_rate_limit(client_ip: str) -> None:
@@ -542,20 +720,63 @@ class BindFeishuRequest(BaseModel):
 # ---------------- Public & Webhook Endpoints ----------------
 
 
-@app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_admin_access)])
+class AdminLoginRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+@app.post("/api/auth/login")
+async def admin_login(req: AdminLoginRequest, request: Request) -> JSONResponse:
+    configured_token = settings.admin_access_token
+    if not configured_token:
+        raise HTTPException(
+            status_code=403,
+            detail="当前环境未配置 ADMIN_ACCESS_TOKEN",
+        )
+    ip = _get_client_ip(request)
+    _check_auth_lock(ip)
+    if not hmac.compare_digest(req.password.strip(), configured_token):
+        await asyncio.sleep(0.4)
+        rem = _record_auth_failure(ip)
+        if rem <= 0:
+            raise HTTPException(
+                status_code=429,
+                detail="口令错误次数过多，已锁定 15 分钟",
+            )
+        raise HTTPException(
+            status_code=401,
+            detail=f"口令错误，还可重试 {rem} 次",
+        )
+    _clear_auth_failures(ip)
+    resp = JSONResponse({"status": "ok", "expires_days": 30})
+    _set_admin_cookie(resp, request, configured_token)
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def admin_logout() -> JSONResponse:
+    resp = JSONResponse({"status": "ok"})
+    resp.delete_cookie("ecom_admin_token", path="/")
+    return resp
+
+
+@app.get("/", response_class=HTMLResponse)
 async def home(request: Request) -> HTMLResponse:
+    try:
+        require_admin_access(request)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            return HTMLResponse(
+                content=_ADMIN_LOGIN_HTML,
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
+        raise
     html = INDEX_HTML_PATH.read_text(encoding="utf-8")
     resp = HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
     configured_token = settings.admin_access_token
     query_token = (request.query_params.get("token") or "").strip()
     if configured_token and query_token and hmac.compare_digest(query_token, configured_token):
-        resp.set_cookie(
-            "ecom_admin_token",
-            query_token,
-            httponly=True,
-            samesite="strict",
-            path="/",
-        )
+        _set_admin_cookie(resp, request, query_token)
     return resp
 
 
