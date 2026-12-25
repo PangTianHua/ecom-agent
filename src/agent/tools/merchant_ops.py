@@ -107,6 +107,16 @@ class StaffPatrolMuteArgs(BaseModel):
     reason: str = Field(default="管理员飞书指令静音", description="静音原因说明")
 
 
+class StaffAlertPolicyArgs(BaseModel):
+    action: Literal["get", "update", "reset"] = Field(default="get", description="操作类型：get(查看当前策略) | update(修改策略) | reset(恢复默认策略)")
+    patrol_notify_enabled: bool | None = Field(default=None, description="是否允许后台定时巡检主动推送飞书预警卡片")
+    patrol_cooldown_hours: float | None = Field(default=None, ge=1.0, le=168.0, description="巡检告警冷却小时数（1.0~168.0）")
+    urgent_only: bool | None = Field(default=None, description="是否仅推送紧急履约预警（超时未发货订单），忽略普通低库存与审核失败")
+    daily_brief_enabled: bool | None = Field(default=None, description="是否自动推送每日经营早报")
+    quiet_hours_start: str | None = Field(default=None, description="免打扰开始时间 HH:MM（如 22:00；传空串可清空）")
+    quiet_hours_end: str | None = Field(default=None, description="免打扰结束时间 HH:MM（如 09:00；传空串可清空）")
+
+
 def register_merchant_ops_tools(
     registry: ToolRegistry,
     adapter: ChannelAdapter,
@@ -333,6 +343,29 @@ def register_merchant_ops_tools(
             return OpsScheduler.unmute_patrol_product(storage, pid)
         return {"ok": False, "errmsg": f"不支持的 action: {act}"}
 
+    async def handle_alert_policy(args: dict[str, Any], ctx: BuyerRuntimeContext) -> Any:
+        from src.ops_scheduler import OpsScheduler
+
+        if storage is None:
+            return {"ok": False, "errmsg": "storage 未初始化"}
+        act = str(args.get("action") or "get").strip().lower()
+        if act == "get":
+            return {"ok": True, "policy": OpsScheduler.get_alert_policy(storage)}
+        if act == "reset":
+            return OpsScheduler.reset_alert_policy(storage)
+        if act == "update":
+            fields = (
+                "patrol_notify_enabled",
+                "patrol_cooldown_hours",
+                "urgent_only",
+                "daily_brief_enabled",
+                "quiet_hours_start",
+                "quiet_hours_end",
+            )
+            patch = {k: args[k] for k in fields if k in args and args[k] is not None}
+            return OpsScheduler.update_alert_policy(storage, patch)
+        return {"ok": False, "errmsg": f"不支持的 action: {act}"}
+
     tools = [
         ToolSpec("staff_set_sku_cost", "[商家专属] 设置商品/SKU 成本价与最低毛利率底线（用于拦截亏本改价与发券）。", ToolDomain.INVENTORY, PermissionLevel.L2_WRITE_AUTO, StaffSetCostArgs, handle_set_cost, ("staff", "admin"), idempotent=True, tags=("inventory", "staff_only", "merchant_ops")),
         ToolSpec("staff_list_sku_costs", "[商家专属] 查询已设置的商品/SKU 成本价与毛利底线台账。", ToolDomain.INVENTORY, PermissionLevel.L0_READ_PUBLIC, StaffListCostsArgs, handle_list_costs, ("staff", "admin"), tags=("inventory", "staff_only", "merchant_ops")),
@@ -347,6 +380,7 @@ def register_merchant_ops_tools(
         ToolSpec("staff_update_order_note", "[商家专属] 更新订单商家内部备注与标旗颜色。", ToolDomain.INVENTORY, PermissionLevel.L2_WRITE_AUTO, StaffOrderNoteArgs, handle_order_note, ("staff", "admin"), idempotent=True, tags=("inventory", "write", "staff_only", "merchant_ops")),
         ToolSpec("staff_run_ops_patrol", "[商家专属] 立即执行超时未发货订单与低库存商品巡检报告。", ToolDomain.INVENTORY, PermissionLevel.L0_READ_PUBLIC, StaffOpsPatrolArgs, handle_ops_patrol, ("staff", "admin"), timeout_s=20.0, tags=("inventory", "staff_only", "merchant_ops")),
         ToolSpec("staff_manage_patrol_mute", "[商家专属] 忽略(mute)、恢复(unmute)或查看(list)巡检预警静音商品清单。", ToolDomain.INVENTORY, PermissionLevel.L2_WRITE_AUTO, StaffPatrolMuteArgs, handle_patrol_mute, ("staff", "admin"), idempotent=True, tags=("ops", "staff_only", "merchant_ops")),
+        ToolSpec("staff_manage_alert_policy", "[商家专属] 查看(get)、修改(update)或重置(reset)后台定时巡检告警冷却小时数、仅紧急事项推送、每日早报开关与免打扰时段（硬生效控制）。", ToolDomain.INVENTORY, PermissionLevel.L2_WRITE_AUTO, StaffAlertPolicyArgs, handle_alert_policy, ("staff", "admin"), idempotent=True, tags=("ops", "staff_only", "merchant_ops")),
     ]
     for spec in tools:
         registry.register(spec)

@@ -367,6 +367,7 @@ class PermissionPolicyEngine:
         )
         domain_mkt_kw = ("订单", "发货", "快递", "运单", "物流", "优惠券", "券", "满减", "秒杀", "抢购", "成本", "毛利")
         domain_bi_kw = ("简报", "早报", "日报", "罗盘", "流量", "成交", "资金", "余额", "提现", "巡检", "sql", "统计", "健康", "转化", "报表", "生意")
+        domain_alert_kw = ("提示", "提醒", "预警", "告警", "通知", "推送", "打扰", "免打扰", "静默", "静音", "频率", "次数", "冷却", "早报")
 
         matched_domains = 0
 
@@ -450,6 +451,17 @@ class PermissionPolicyEngine:
                     "staff_diagnose_store_health",
                     "staff_query_bi_sql",
                     "staff_manage_patrol_mute",
+                    "staff_manage_alert_policy",
+                }
+            )
+
+        if any(k in low for k in domain_alert_kw):
+            matched_domains += 1
+            selected.update(
+                {
+                    "staff_manage_alert_policy",
+                    "staff_manage_patrol_mute",
+                    "staff_run_ops_patrol",
                 }
             )
 
@@ -465,6 +477,7 @@ class PermissionPolicyEngine:
                     "staff_update_stock",
                     "staff_diagnose_audit_failure",
                     "staff_manage_patrol_mute",
+                    "staff_manage_alert_policy",
                     "staff_run_ops_patrol",
                     "staff_get_daily_ops_brief",
                     "staff_list_pending_orders",

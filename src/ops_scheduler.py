@@ -21,6 +21,106 @@ class OpsScheduler:
 
     ALERT_COOLDOWN_SECONDS = 6 * 3600.0
     MUTED_PATROL_KEY = "ops_patrol_muted_products"
+    ALERT_POLICY_KEY = "ops_alert_policy"
+    DEFAULT_ALERT_POLICY: dict[str, Any] = {
+        "patrol_notify_enabled": True,     # 后台巡检是否允许主动推送飞书预警卡片
+        "patrol_cooldown_hours": 6.0,      # 巡检告警冷却小时数（1.0 ~ 168.0，覆盖固定 6h）
+        "urgent_only": False,              # True 时后台巡检仅推送超时未发货订单，不推普通低库存/审核失败
+        "daily_brief_enabled": True,       # 是否自动推送每日经营早报
+        "quiet_hours_start": "",           # 免打扰开始时间 HH:MM（如 "22:00"，空串表示关闭）
+        "quiet_hours_end": "",             # 免打扰结束时间 HH:MM（如 "09:00"，空串表示关闭）
+    }
+
+    @staticmethod
+    def _parse_hhmm(raw: str) -> int | None:
+        s = str(raw or "").strip()
+        if not s:
+            return None
+        parts = s.split(":")
+        if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+            return None
+        if len(parts[0]) != 2 or len(parts[1]) != 2:
+            return None
+        hh, mm = int(parts[0]), int(parts[1])
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return hh * 60 + mm
+        return None
+
+    @classmethod
+    def get_alert_policy(cls, storage: Storage) -> dict[str, Any]:
+        policy = dict(cls.DEFAULT_ALERT_POLICY)
+        raw = storage.get_setting(cls.ALERT_POLICY_KEY, "{}") or "{}"
+        try:
+            loaded = json.loads(raw)
+        except Exception:
+            return policy
+        if not isinstance(loaded, dict):
+            return policy
+        for key in ("patrol_notify_enabled", "urgent_only", "daily_brief_enabled"):
+            if key in loaded and isinstance(loaded[key], bool):
+                policy[key] = loaded[key]
+        if "patrol_cooldown_hours" in loaded:
+            try:
+                val = float(loaded["patrol_cooldown_hours"])
+                if 1.0 <= val <= 168.0:
+                    policy["patrol_cooldown_hours"] = round(val, 2)
+            except Exception:
+                pass
+        qs = str(loaded.get("quiet_hours_start") or "").strip()
+        qe = str(loaded.get("quiet_hours_end") or "").strip()
+        if qs and qe and cls._parse_hhmm(qs) is not None and cls._parse_hhmm(qe) is not None:
+            policy["quiet_hours_start"] = qs
+            policy["quiet_hours_end"] = qe
+        return policy
+
+    @classmethod
+    def update_alert_policy(cls, storage: Storage, patch: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(patch, dict):
+            return {"ok": False, "errmsg": "策略参数必须为对象"}
+        merged = cls.get_alert_policy(storage)
+        for key in ("patrol_notify_enabled", "urgent_only", "daily_brief_enabled"):
+            if key in patch and patch[key] is not None:
+                merged[key] = bool(patch[key])
+        if "patrol_cooldown_hours" in patch and patch["patrol_cooldown_hours"] is not None:
+            try:
+                val = float(patch["patrol_cooldown_hours"])
+            except Exception:
+                return {"ok": False, "errmsg": "patrol_cooldown_hours 必须是数字"}
+            if not (1.0 <= val <= 168.0):
+                return {"ok": False, "errmsg": "patrol_cooldown_hours 需在 1.0 ~ 168.0 小时之间"}
+            merged["patrol_cooldown_hours"] = round(val, 2)
+        if "quiet_hours_start" in patch and patch["quiet_hours_start"] is not None:
+            qs = str(patch["quiet_hours_start"]).strip()
+            if qs and cls._parse_hhmm(qs) is None:
+                return {"ok": False, "errmsg": "quiet_hours_start 格式需为 HH:MM（00:00~23:59）或空串"}
+            merged["quiet_hours_start"] = qs
+        if "quiet_hours_end" in patch and patch["quiet_hours_end"] is not None:
+            qe = str(patch["quiet_hours_end"]).strip()
+            if qe and cls._parse_hhmm(qe) is None:
+                return {"ok": False, "errmsg": "quiet_hours_end 格式需为 HH:MM（00:00~23:59）或空串"}
+            merged["quiet_hours_end"] = qe
+        if bool(merged["quiet_hours_start"]) != bool(merged["quiet_hours_end"]):
+            return {"ok": False, "errmsg": "免打扰时段需同时设置开始与结束时间（或同时清空）"}
+        storage.set_setting(cls.ALERT_POLICY_KEY, json.dumps(merged, ensure_ascii=False))
+        return {"ok": True, "policy": merged}
+
+    @classmethod
+    def reset_alert_policy(cls, storage: Storage) -> dict[str, Any]:
+        default_policy = dict(cls.DEFAULT_ALERT_POLICY)
+        storage.set_setting(cls.ALERT_POLICY_KEY, json.dumps(default_policy, ensure_ascii=False))
+        return {"ok": True, "policy": default_policy}
+
+    @classmethod
+    def is_in_quiet_hours(cls, policy: dict[str, Any], now_dt: datetime | None = None) -> bool:
+        start_m = cls._parse_hhmm(str(policy.get("quiet_hours_start") or ""))
+        end_m = cls._parse_hhmm(str(policy.get("quiet_hours_end") or ""))
+        if start_m is None or end_m is None or start_m == end_m:
+            return False
+        dt = now_dt or datetime.now()
+        cur_m = dt.hour * 60 + dt.minute
+        if start_m > end_m:
+            return cur_m >= start_m or cur_m < end_m
+        return start_m <= cur_m < end_m
 
     @classmethod
     def get_muted_patrol_products(cls, storage: Storage) -> dict[str, dict[str, Any]]:
@@ -127,6 +227,7 @@ class OpsScheduler:
                     }
                 )
 
+        policy = self.get_alert_policy(self.storage)
         result = {
             "ok": True,
             "pending_orders_count": len(pending_orders),
@@ -139,7 +240,9 @@ class OpsScheduler:
             "audit_failed_products": audit_failed_products[:10],
             "muted_count": len(muted_ids),
             "muted_product_ids": sorted(muted_ids),
+            "alert_policy": policy,
             "alert_sent": False,
+            "alert_suppressed_reason": "",
         }
         self.storage.add_event(
             "ops_patrol_completed",
@@ -153,39 +256,53 @@ class OpsScheduler:
         )
 
         if notify and (overdue_orders or low_stock_items or audit_failed_products):
-            last_ts = float(self.storage.get_setting("last_ops_patrol_alert_ts", "0") or "0")
-            if now - last_ts >= self.ALERT_COOLDOWN_SECONDS:
-                lines = []
-                if overdue_orders:
-                    lines.append(f"• **超时未发货订单（>{self.settings.unshipped_alert_hours:.0f}h）**：共 **{len(overdue_orders)}** 笔")
-                    for item in overdue_orders[:3]:
-                        lines.append(f"  - `{item['order_id']}`（已等待 {item['age_hours']}h，¥{item['order_price_yuan']}）")
-                if low_stock_items:
-                    lines.append(f"• **低库存预警（≤{low_thresh} 件）**：共 **{len(low_stock_items)}** 款商品")
-                    for item in low_stock_items[:3]:
-                        lines.append(f"  - {item['name']}（`{item['product_id']}`）：{item['low_skus']}")
-                if audit_failed_products:
-                    lines.append(f"• **审核失败待整改商品（edit_status=3）**：共 **{len(audit_failed_products)}** 款")
-                    for item in audit_failed_products[:3]:
-                        lines.append(f"  - {item['name']}（`{item['product_id']}`）：{item['latest_reason'][:80]}")
-                lines.append("\n💡 可直接回复「全部解决」自动补库并诊断，或回复「删除 <商品ID>」/「忽略预警 <商品ID>」")
-                await self.notifier.notify_ops_event(
-                    kind="ops_alert",
-                    title="店铺履约、库存与商品审核巡检预警",
-                    body="\n".join(lines),
-                    extra={
-                        "overdue": len(overdue_orders),
-                        "low_stock": len(low_stock_items),
-                        "audit_failed": len(audit_failed_products),
-                    },
-                )
-                self.storage.set_setting("last_ops_patrol_alert_ts", str(int(now)))
-                result["alert_sent"] = True
+            if not policy["patrol_notify_enabled"]:
+                result["alert_suppressed_reason"] = "patrol_notify_disabled"
+            elif policy["urgent_only"] and not overdue_orders:
+                result["alert_suppressed_reason"] = "urgent_only_no_overdue"
+            elif self.is_in_quiet_hours(policy) and not overdue_orders:
+                result["alert_suppressed_reason"] = "quiet_hours"
+            else:
+                cooldown_s = max(3600.0, float(policy["patrol_cooldown_hours"]) * 3600.0)
+                last_ts = float(self.storage.get_setting("last_ops_patrol_alert_ts", "0") or "0")
+                if now - last_ts < cooldown_s:
+                    result["alert_suppressed_reason"] = "cooldown"
+                else:
+                    urgent_only = bool(policy["urgent_only"])
+                    lines = []
+                    if overdue_orders:
+                        lines.append(f"• **超时未发货订单（>{self.settings.unshipped_alert_hours:.0f}h）**：共 **{len(overdue_orders)}** 笔")
+                        for item in overdue_orders[:3]:
+                            lines.append(f"  - `{item['order_id']}`（已等待 {item['age_hours']}h，¥{item['order_price_yuan']}）")
+                    if not urgent_only and low_stock_items:
+                        lines.append(f"• **低库存预警（≤{low_thresh} 件）**：共 **{len(low_stock_items)}** 款商品")
+                        for item in low_stock_items[:3]:
+                            lines.append(f"  - {item['name']}（`{item['product_id']}`）：{item['low_skus']}")
+                    if not urgent_only and audit_failed_products:
+                        lines.append(f"• **审核失败待整改商品（edit_status=3）**：共 **{len(audit_failed_products)}** 款")
+                        for item in audit_failed_products[:3]:
+                            lines.append(f"  - {item['name']}（`{item['product_id']}`）：{item['latest_reason'][:80]}")
+                    lines.append("\n💡 可直接回复「全部解决」自动补库并诊断，或回复「删除 <商品ID>」/「忽略预警 <商品ID>」")
+                    await self.notifier.notify_ops_event(
+                        kind="ops_alert",
+                        title="店铺履约超时紧急预警" if urgent_only else "店铺履约、库存与商品审核巡检预警",
+                        body="\n".join(lines),
+                        extra={
+                            "overdue": len(overdue_orders),
+                            "low_stock": 0 if urgent_only else len(low_stock_items),
+                            "audit_failed": 0 if urgent_only else len(audit_failed_products),
+                        },
+                    )
+                    self.storage.set_setting("last_ops_patrol_alert_ts", str(int(now)))
+                    result["alert_sent"] = True
 
         return result
 
     async def _maybe_send_daily_brief(self) -> None:
         if self.brief_builder is None:
+            return
+        policy = self.get_alert_policy(self.storage)
+        if not policy["daily_brief_enabled"] or self.is_in_quiet_hours(policy):
             return
         cur_hour = datetime.now().hour
         if cur_hour != int(self.settings.daily_brief_hour):

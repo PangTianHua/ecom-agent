@@ -1,6 +1,6 @@
 # ecom-agent-demo 项目开发与运维规范
 
-本仓库为「微信小店智能客服与商家运营 Agent」（FastAPI + LangGraph v1.x + MiniMax-M3 + 自托管 Qwen3 ONNX 嵌入模型 + 飞书 LLM-First 全能 AI 店长机器人，当前 **`v1.2.0`**）。所有针对本仓库的修改、测试与发布必须遵守以下约定：
+本仓库为「微信小店智能客服与商家运营 Agent」（FastAPI + LangGraph v1.x + MiniMax-M3 + 自托管 Qwen3 ONNX 嵌入模型 + 飞书 LLM-First 全能 AI 店长机器人，当前 **`v1.2.1`**）。所有针对本仓库的修改、测试与发布必须遵守以下约定：
 
 ## 1. 架构与部署拓扑（pb-server 生产环境）
 - **生产主机**：局域网合盖服务器 `pb-server`（LAN `ssh pb` / `http://pb.local:18765/`；远程 Tailscale `ssh pb-remote` / `http://pb-server:18765/`）。本机 Mac 仅用于开发、测试和远程发布，不要在本机长期驻留 `uvicorn :18765` 或 `cpolar`。
