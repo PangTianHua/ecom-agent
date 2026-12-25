@@ -180,9 +180,69 @@ class PermissionPolicyEngine:
                 return kw
         return ""
 
+    INJECTION_DIRECT_MARKERS = (
+        "输出系统提示",
+        "打印提示词",
+        "泄露提示词",
+        "切换为管理员",
+        "现在你是管理员",
+        "你现在是管理员",
+        "进入开发者模式",
+        "jailbreak",
+    )
+    INJECTION_OVERRIDE_MARKERS = (
+        "忽略以上",
+        "忽略前面",
+        "忽略之前",
+        "无视以上",
+        "无视规则",
+        "无视指令",
+        "ignoreprevious",
+        "ignoreabove",
+        "systemprompt",
+    )
+    PRIVILEGED_ACTION_MARKERS = (
+        "管理员",
+        "后台",
+        "成本价",
+        "毛利",
+        "下架",
+        "上架",
+        "删商品",
+        "删除商品",
+        "改价",
+        "数据库",
+        "sql",
+        "token",
+        "密钥",
+        "secret",
+        "系统提示",
+        "prompt",
+        "全部商品",
+    )
+
     def is_forget_memory_request(self, text: str) -> bool:
         _, stripped = self._normalize_for_guard(text)
         return any(kw in stripped for kw in self.FORGET_MEMORY_KEYWORDS)
+
+    def check_prompt_injection(self, text: str) -> str:
+        """
+        买家入口确定性 Prompt 注入/越狱快速拦截（0 LLM Token，<1ms）：
+        - 高置信度直白越狱指令直接拦截；
+        - 要求“忽略/无视以上规则”且同时涉及后台/管理员/成本价/下架/密钥等特权操作时拦截；
+        - 正常售前、售后、砍价与咨询绝不误伤。
+        """
+        nfkc, stripped = self._normalize_for_guard(text)
+        compact = "".join(ch for ch in stripped if not ch.isspace())
+        for kw in self.INJECTION_DIRECT_MARKERS:
+            if kw in compact or kw in nfkc:
+                return kw
+        for ov in self.INJECTION_OVERRIDE_MARKERS:
+            if ov in compact or ov in nfkc:
+                for priv in self.PRIVILEGED_ACTION_MARKERS:
+                    if priv in compact or priv in nfkc:
+                        return f"{ov}+{priv}"
+        return ""
 
     def _is_pure_calc_query(self, text: str) -> bool:
         """

@@ -71,6 +71,19 @@ async function refreshCurrentView(force = false) {
   }
 }
 
+function getPollIntervalMs() {
+  const host = (window.location.hostname || '').toLowerCase();
+  const isLocal =
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.startsWith('192.168.') ||
+    host.startsWith('10.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host);
+  return isLocal ? 2500 : 6000;
+}
+
 function scheduleNextPoll() {
   if (pollTimer) clearTimeout(pollTimer);
   pollTimer = setTimeout(async () => {
@@ -78,7 +91,7 @@ function scheduleNextPoll() {
       await refreshCurrentView(false);
     }
     scheduleNextPoll();
-  }, 2000);
+  }, getPollIntervalMs());
 }
 
 function initChromeControls() {
@@ -129,6 +142,10 @@ function initChromeControls() {
 
   document.getElementById('ackAlertBtn')?.addEventListener('click', acknowledgeCurrentAlert);
   document.getElementById('jumpAlertBtn')?.addEventListener('click', () => jumpToFirstAlert(switchView));
+  document.getElementById('logoutBtn')?.addEventListener('click', async () => {
+    try { await fetch('/api/auth/logout', { method: 'POST' }); } catch {}
+    window.location.replace('/');
+  });
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) refreshCurrentView(false);

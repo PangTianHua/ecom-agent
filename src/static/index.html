@@ -12,11 +12,11 @@
       document.querySelector('meta[name="color-scheme"]').content = 'light';
     }
   </script>
-  <title>微信小店智能客服与运营工作台 · v1.1.0</title>
-  <link rel="stylesheet" href="/static/css/tokens.css" />
-  <link rel="stylesheet" href="/static/css/layout.css" />
-  <link rel="stylesheet" href="/static/css/components.css" />
-  <link rel="stylesheet" href="/static/css/views.css" />
+  <title>微信小店智能客服与运营工作台 · v1.2.1</title>
+  <link rel="stylesheet" href="/static/css/tokens.css?v=1.2.1" />
+  <link rel="stylesheet" href="/static/css/layout.css?v=1.2.1" />
+  <link rel="stylesheet" href="/static/css/components.css?v=1.2.1" />
+  <link rel="stylesheet" href="/static/css/views.css?v=1.2.1" />
 </head>
 <body>
   <div class="app-shell">
@@ -27,7 +27,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">微信小店工作台</span>
-          <span class="brand-sub">LangGraph Agent · v1.1.0</span>
+          <span class="brand-sub">LangGraph Agent · v1.2.1</span>
         </div>
       </div>
 
@@ -120,6 +120,7 @@
             <button type="button" class="seg-btn active" data-theme="light" aria-pressed="true" title="切换为明亮白色主题">☀️ 明亮</button>
             <button type="button" class="seg-btn" data-theme="dark" aria-pressed="false" title="切换为深色暗黑主题">🌙 深色</button>
           </div>
+          <button type="button" class="btn btn-sm" id="logoutBtn" title="退出当前登录">退出</button>
         </div>
       </header>
 
@@ -547,6 +548,13 @@
             </div>
 
             <div id="bitab-patrol" class="stack" hidden>
+              <div class="sub-card" id="alertPolicyCard">
+                <div class="row-between">
+                  <strong>后台告警硬策略（v1.2.1）</strong>
+                  <button type="button" class="btn btn-xs btn-primary" id="editAlertPolicyBtn">编辑策略</button>
+                </div>
+                <div id="alertPolicySummary" class="hint" style="margin-top: 6px;">加载中...</div>
+              </div>
               <div class="row-between">
                 <span class="hint">巡检超时未发货、低库存与审核失败商品，支持按商品 ID 一键静音或恢复预警。</span>
                 <div class="row">
@@ -669,6 +677,6 @@
 
   <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
 
-  <script type="module" src="/static/js/app.js"></script>
+  <script type="module" src="/static/js/app.js?v=1.2.1"></script>
 </body>
 </html>

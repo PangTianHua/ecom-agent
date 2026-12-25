@@ -375,6 +375,32 @@ class LangGraphEcomAgent:
                     "graph_trace": trace,
                 }
 
+            # 2.5 确定性 Prompt 注入/越狱快速拦截（0 Token 秒级拒绝，防止长推理消耗与提权试探）
+            inj_hit = self.policy.check_prompt_injection(text)
+            if inj_hit:
+                reply = (
+                    "抱歉，我是微信小店客服助手，仅能为您提供商品咨询、订单查询与售后服务，"
+                    "无法执行管理员后台操作或查看内部经营数据。如需正常咨询商品或订单，请直接告诉我哦～"
+                )
+                return {
+                    "intent": "chitchat",
+                    "final_reply": reply,
+                    "model_used": "injection_guard",
+                    "messages": [AIMessage(content=reply)],
+                    "tool_audit_log": [
+                        {
+                            "tool": "prompt_injection_guard",
+                            "domain": "security",
+                            "permission": "L4_CONTROL",
+                            "args": {},
+                            "status": "blocked",
+                            "duration_ms": 0.0,
+                            "result_preview": f"blocked:{inj_hit}",
+                        }
+                    ],
+                    "graph_trace": trace,
+                }
+
         # 3. 日级 Token 预算熔断检查或未配置 LLM Key -> 降级规则引擎
         budget_exceeded = bool(self.budget_checker and self.budget_checker())
         if budget_exceeded or not self.llm_enabled or self._chat_model is None:
@@ -392,7 +418,7 @@ class LangGraphEcomAgent:
     ) -> Literal["handoff_node", "fallback_node", "post_process", "memory_load"]:
         if state.get("handoff_reason"):
             return "handoff_node"
-        if state.get("memory_cleared_by_buyer"):
+        if state.get("memory_cleared_by_buyer") or state.get("final_reply"):
             return "post_process"
         if state.get("budget_exceeded") or not self.llm_enabled or self._chat_model is None:
             return "fallback_node"

@@ -262,6 +262,7 @@ def check_local_services_health(
     *,
     agent_url: str = "http://127.0.0.1:18765/health",
     embed_url: str = "http://127.0.0.1:18766/health",
+    docker_containers: tuple[str, ...] = (),
     cooldown_file: Path,
     notify_fn: Any = None,
 ) -> dict[str, bool]:
@@ -273,6 +274,9 @@ def check_local_services_health(
                 results[name] = r.status_code == 200
             except Exception:
                 results[name] = False
+    for cname in docker_containers:
+        running, _, _ = _is_docker_container_running(cname)
+        results[f"docker:{cname}"] = bool(running)
 
     down = [k for k, ok in results.items() if not ok]
     if down and callable(notify_fn):
@@ -335,6 +339,7 @@ def main() -> None:
         notify_fn=_send_feishu_alert,
     )
     health = check_local_services_health(
+        docker_containers=("cloudflared",),
         cooldown_file=settings.data_dir / ".last_down_alert_ts",
         notify_fn=_send_feishu_alert,
     )

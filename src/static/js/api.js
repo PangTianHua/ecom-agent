@@ -1,5 +1,6 @@
 const ADMIN_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
-export const BASE_TITLE = '微信小店智能客服与运营工作台 · v1.1.0';
+export const BASE_TITLE = '微信小店智能客服与运营工作台 · v1.2.1';
+let _reloadingOn401 = false;
 
 export const renderSig = {};
 let sharedAudioCtx = null;
@@ -126,6 +127,11 @@ export async function apiFetch(url, options = {}) {
   if (ADMIN_TOKEN) headers['X-Admin-Token'] = ADMIN_TOKEN;
   const res = await fetch(url, Object.assign({}, options, { headers }));
   if (!res.ok) {
+    if (res.status === 401 && !_reloadingOn401) {
+      _reloadingOn401 = true;
+      window.location.reload();
+      throw new Error('登录已过期，正在跳转登录页...');
+    }
     let detail = `HTTP ${res.status}`;
     try {
       const errJson = await res.json();

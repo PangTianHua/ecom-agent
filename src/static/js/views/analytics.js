@@ -138,6 +138,28 @@ export async function loadAnalytics() {
   }
 }
 
+let currentAlertPolicy = null;
+
+async function loadAlertPolicy() {
+  const box = document.getElementById('alertPolicySummary');
+  if (!box) return;
+  try {
+    const res = await apiFetch('/api/staff/ops/alert-policy');
+    const data = await res.json();
+    const p = data.policy || {};
+    currentAlertPolicy = p;
+    const quiet = p.quiet_hours_start && p.quiet_hours_end ? `${p.quiet_hours_start}–${p.quiet_hours_end}` : '未开启';
+    box.textContent =
+      `巡检推送：${p.patrol_notify_enabled ? '开' : '关'} ｜ ` +
+      `冷却：${p.patrol_cooldown_hours ?? 6}h ｜ ` +
+      `仅推紧急：${p.urgent_only ? '是' : '否'} ｜ ` +
+      `每日早报：${p.daily_brief_enabled ? '开' : '关'} ｜ ` +
+      `免打扰：${quiet}`;
+  } catch (err) {
+    box.textContent = `策略加载失败：${err.message}`;
+  }
+}
+
 async function loadMutedAlerts() {
   const box = document.getElementById('mutedAlertsList');
   if (!box) return;
@@ -229,7 +251,10 @@ export function initAnalyticsView() {
       const el = document.getElementById(`bitab-${k}`);
       if (el) el.hidden = k !== key;
     });
-    if (key === 'patrol') loadMutedAlerts();
+    if (key === 'patrol') {
+      loadAlertPolicy();
+      loadMutedAlerts();
+    }
   });
 
   document.getElementById('loadBiBriefBtn')?.addEventListener('click', async () => {
@@ -274,6 +299,42 @@ export function initAnalyticsView() {
   });
 
   document.getElementById('runBiPatrolBtn')?.addEventListener('click', runBiPatrol);
+
+  document.getElementById('editAlertPolicyBtn')?.addEventListener('click', async () => {
+    if (!currentAlertPolicy) await loadAlertPolicy();
+    const p = currentAlertPolicy || {};
+    const val = await openFormDialog({
+      title: '编辑后台告警硬策略',
+      fields: [
+        { name: 'patrol_cooldown_hours', label: '巡检告警冷却小时数 (1-168)', value: String(p.patrol_cooldown_hours ?? 24), required: true },
+        { name: 'urgent_only', label: '仅推紧急履约预警 (true/false)', value: String(Boolean(p.urgent_only)), presets: ['true', 'false'] },
+        { name: 'patrol_notify_enabled', label: '巡检主动推送 (true/false)', value: String(p.patrol_notify_enabled !== false), presets: ['true', 'false'] },
+        { name: 'daily_brief_enabled', label: '每日经营早报 (true/false)', value: String(p.daily_brief_enabled !== false), presets: ['true', 'false'] },
+        { name: 'quiet_hours_start', label: '免打扰开始 (HH:MM，留空关闭)', value: String(p.quiet_hours_start || '') },
+        { name: 'quiet_hours_end', label: '免打扰结束 (HH:MM，留空关闭)', value: String(p.quiet_hours_end || '') },
+      ],
+    });
+    if (!val) return;
+    const toBool = (s) => String(s || '').trim().toLowerCase() === 'true';
+    try {
+      await apiFetch('/api/staff/ops/alert-policy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          patrol_cooldown_hours: Number(val.patrol_cooldown_hours),
+          urgent_only: toBool(val.urgent_only),
+          patrol_notify_enabled: toBool(val.patrol_notify_enabled),
+          daily_brief_enabled: toBool(val.daily_brief_enabled),
+          quiet_hours_start: val.quiet_hours_start.trim(),
+          quiet_hours_end: val.quiet_hours_end.trim(),
+        }),
+      });
+      showToast('后台告警硬策略已更新并立即生效', 'success');
+      await loadAlertPolicy();
+    } catch (err) {
+      showToast('更新告警策略失败：' + err.message, 'error');
+    }
+  });
 
   document.getElementById('addMutedAlertBtn')?.addEventListener('click', async () => {
     const val = await openFormDialog({
